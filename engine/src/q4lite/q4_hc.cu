@@ -192,6 +192,62 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_m(const float* __restrict__ t
         x[blockIdx.x * DPB + threadIdx.x] = sum / static_cast<float>(hc);
     }
 }
+
+// HIP multi-token variant (NT = 2..4): combines DPB=4 positions/block with cross-token q_up weight reuse in one block (grid D / DPB, 256 threads).
+// Warps 0..(2*NT-1) compute all NT tokens' silu + FWHT-128 in parallel (1x FWHT latency, 0 extra passes), while q_up / epu are loaded once up front.
+template <int DPB, int NT>
+__global__ void __launch_bounds__(256) k_hc_up_mix_mn(const float* __restrict__ t_all, const int8_t* __restrict__ qu, const float* __restrict__ epu, const float* __restrict__ hn_all, int hc, int D,
+                                                      float inv_hc, float* __restrict__ x_all) {
+    static_assert(NT >= 2 && NT <= 4, "k_hc_up_mix_mn requires 2 <= NT <= 4 so 2*NT <= 8 warps");
+    constexpr int IT = DPB / 2;
+    __shared__ float trot[NT][256];
+    __shared__ float part[NT][DPB * 4];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int c = warp & 3, pj = warp >> 2;
+    const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
+    uint2 w[IT];
+    float eff[IT];
+#pragma unroll
+    for (int it = 0; it < IT; ++it) {
+        const int d = blockIdx.x * DPB + it * 2 + pj;
+        const int row = c * D + d;
+        eff[it] = epu[static_cast<size_t>(row) * 4 + g];
+        w[it] = *reinterpret_cast<const uint2*>(qu + static_cast<size_t>(row) * 256 + idx0);
+    }
+    if (warp < 2 * NT) {   // all NT tokens' FWHT-128 run concurrently across warps 0..(2*NT-1)
+        const int tk = warp >> 1, half = warp & 1;
+        const float* t = t_all + static_cast<size_t>(tk) * 256;
+        float v[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = siluf_(t[half * 128 + lane * 4 + i] * inv_hc);
+        dk::fwht128_warp(v, lane);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) trot[tk][half * 128 + lane * 4 + i] = v[i];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int it = 0; it < IT; ++it) {
+        const int d = blockIdx.x * DPB + it * 2 + pj;
+        const uint32_t ww[2] = {w[it].x, w[it].y};
+#pragma unroll
+        for (int tk = 0; tk < NT; ++tk) {
+            float s = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) s += static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * trot[tk][idx0 + j];
+            float acc = eff[it] * s;
+#pragma unroll
+            for (int off = 16; off >= 1; off >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
+            if (lane == 0) part[tk][(it * 2 + pj) * 4 + c] = sigmoidf_(acc) * hn_all[static_cast<size_t>(tk) * hc * D + static_cast<size_t>(c) * D + d];
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < NT * DPB) {
+        const int tk = threadIdx.x / DPB, p = threadIdx.x % DPB;
+        float sum = 0.0f;
+        for (int cc = 0; cc < 4; ++cc) sum += part[tk][p * 4 + cc];   // fixed order over the branches (hc == 4)
+        x_all[static_cast<size_t>(tk) * D + blockIdx.x * DPB + p] = sum / static_cast<float>(hc);
+    }
+}
 #endif
 
 // STRATA_Q4_D_HC (default on, =0 off), one token: norm + rotation + down + inject in ONE kernel (4 warps = the 4 branches).  Every block recomputes the group RMS and the FWHT-128 rotation of the whole 8192-vector in shared
@@ -543,6 +599,9 @@ void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, co
     const float inv_hc = 1.0f / static_cast<float>(hc);
 #if defined(STRATA_USE_HIP)
     if (D % 4 == 0) {
+        if (N == 2) { k_hc_up_mix_mn<4, 2><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return; }
+        if (N == 3) { k_hc_up_mix_mn<4, 3><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return; }
+        if (N == 4) { k_hc_up_mix_mn<4, 4><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return; }
         k_hc_up_mix_m<4><<<dim3(D / 4, N), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x);   // 4 positions per block: 6.4 us per call against 23.6 us for the 2-position kernel (R9700; 8 positions: 17 us, 16: 7.5 us)
         return;
     }
