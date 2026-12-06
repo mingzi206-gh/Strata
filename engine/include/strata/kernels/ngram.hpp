@@ -222,6 +222,8 @@ public:
     bool is_open() const;
     /// True when `PleIoOptions::lock` was asked for and the OS lock succeeded (false: pages only pre-touched).
     bool locked() const;
+    /// True when `PleIoOptions::lock` pre-faulted every page into RAM (even if `mlock` was refused by RLIMIT_MEMLOCK).
+    bool faulted() const;
     /// Gives a resident lock back (Mmap mode): the pages stay mapped and cached, but the OS may reclaim them again, so the RAM counts as
     /// available.  False when the table was not locked.  Used by the residency policy when the table's lock would leave the
     /// conversation cache no room (#4518).

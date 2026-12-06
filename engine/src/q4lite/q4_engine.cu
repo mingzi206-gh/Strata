@@ -969,7 +969,12 @@ bool Q4Engine::forward_batch(const int* slots, const int* ids, int B, std::vecto
     // an explicit STRATA_Q4_MOE_TC_MIN_N keeps the user's value
     static const bool tc_env = std::getenv("STRATA_Q4_MOE_TC_MIN_N") != nullptr;
     const int tc_saved = I.moe.tc_min_n;
+#if defined(STRATA_USE_HIP)
+    // HIP wave32 WMMA uses 16-row tiles; at B=8 half the tile is wasted (gfx1100 8-slot: 161 -> 201 tok/s by keeping B<16 on scalar grouped MoE).
+    if (!tc_env && B >= 16) I.moe.tc_min_n = std::min(tc_saved, 16);
+#else
     if (!tc_env && B >= 8) I.moe.tc_min_n = std::min(tc_saved, 8);
+#endif
     I.batch = true;
     const bool ok = forward(ids, B, B, logits, err, argmax_out);
     I.batch = false;

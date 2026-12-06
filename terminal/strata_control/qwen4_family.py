@@ -278,7 +278,7 @@ def engine_has(feature: str, components=None) -> bool:
 
 def strata_parallel_ready() -> bool:
     """Does the standalone strata-q4-lite take `--parallel`?  False until Q4-CORE's continuous batching is merged (STRATA_BUILD_FLAG_READY["parallel"])."""
-    return bool(STRATA_BUILD_FLAG_READY.get("parallel")) or engine_has("parallel")
+    return bool(STRATA_BUILD_FLAG_READY.get("parallel")) or os.environ.get("STRATA_Q4_PARALLEL_READY") == "1" or engine_has("parallel")
 
 
 def parallel_offered(build=None, backend=None) -> bool:
@@ -444,13 +444,13 @@ STRATA_SPEC_ARGS = ["--spec", "2"]            # with --mtp <MTP.strata> on a str
 STRATA_LOOP_ALIASES = ("--loop", "--loop-file")  # the engine's own short spelling (`--loop 2 --loop-file F`): accepted by it, never written by us, but stripped like the rest
 ALL_LOOP_FLAGS = ENGINE_LOOP_FLAGS + STRATA_LOOP_ALIASES        # every Loop flag of either spelling: stripped together when Loop is off or not ready
 #: THE flags of `strata-q4-lite --serve` (SHIP, GATE-Q4-SERVE; any other flag exits 2): {flag: values taken}.  Aliases the engine accepts: --native = --model, --max-context = --max-ctx, --gpu = --device.
-STRATA_SERVE_FLAGS = {"--model": 1, "--native": 1, "--ple-gguf": 1, "--max-ctx": 1, "--max-context": 1, "--device": 1, "--gpu": 1, "--chunk": 1, "--max-tokens": 1, "--eos": 1,
+STRATA_SERVE_FLAGS = {"--model": 1, "--native": 1, "--ple-gguf": 1, "--ple-io": 1, "--max-ctx": 1, "--max-context": 1, "--device": 1, "--gpu": 1, "--chunk": 1, "--max-tokens": 1, "--eos": 1,
                       "--vram-budget": 1, "--vram-reserve": 1, "--embed-host": 1, "--mtp": 1, "--spec": 1, "--loop-adapter": 1, "--loop-passes": 1, "--loop": 1, "--loop-file": 1, "--loop-coda": 1, "--kv": 1, "--parallel": 1, "--batch": 1, "--slots": 1}      # the Loop flags: only with a Loop ready for the build (serve strips them otherwise)
 #: `--kv` is in the table for when the host takes it, but passed ONLY when strata_kv_flag_ready() (KV_READY of the "strata" source); before that serve drops it with the usual one line (exit 2 otherwise)
 STRATA_SERVE_GATED = ("--kv", "--parallel", "--batch", "--slots")
 #: flags the engine ACCEPTS AND IGNORES (it prints a stderr note): the launcher's and the GGUF build's spellings of options this engine does not have yet.  Serve leaves them out of the start, quietly.
 STRATA_SERVE_IGNORED = frozenset({"--vision", "--loop-direct-t1", "--spec-min-p", "--conversation-cache-mib",
-                                  "--ple-io", "--threads", "--logits-rows", "--kv-init", "--tail-role-token", "--session-save-reclaim", "--no-mmap", "--ple-ram"})
+                                  "--threads", "--logits-rows", "--kv-init", "--tail-role-token", "--session-save-reclaim", "--no-mmap", "--ple-ram"})
 #: the GEN keys the engine takes (a request sends nothing else; hold=, logprobs=, image= and the loop keys are answered ERR): serve/server.py StrataEngine.sampling_keys(q4s=True)
 STRATA_GEN_KEYS = ("temperature", "top_p", "top_k", "min_p", "seed", "penalty_repeat", "penalty_freq", "penalty_present", "penalty_last_n", "pen_from", "thinking")
 STRATA_TOP_K_CAP = 64

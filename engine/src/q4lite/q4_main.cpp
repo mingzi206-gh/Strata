@@ -428,8 +428,9 @@ int main(int argc, char** argv) {
             rio.lock = o.ple_io != "mmap";   // mmap: mapped, not locked (the OS file cache holds the pages as far as the RAM allows)
             ple.close();
             std::string perr;
-            if (ple.open(o.ple, perr, rio) && (ple.locked() || o.ple_io == "mmap")) {
-                std::printf("PLE table: %s in RAM (%.1f GiB; RAM budget %.1f GiB, experts pinned %.1f GiB)\n", ple.locked() ? "locked" : "mapped", need / 1073741824.0, cap / 1073741824.0, pinned / 1073741824.0);
+            if (ple.open(o.ple, perr, rio) && (ple.locked() || ple.faulted() || o.ple_io == "mmap")) {
+                const char* how_ple = ple.locked() ? "locked" : (ple.faulted() ? "faulted-resident" : "mapped");
+                std::printf("PLE table: %s in RAM (%.1f GiB; RAM budget %.1f GiB, experts pinned %.1f GiB)\n", how_ple, need / 1073741824.0, cap / 1073741824.0, pinned / 1073741824.0);
             } else {
                 std::fprintf(stderr, "PLE table: the lock in RAM failed (%s): reading rows from the drive\n", perr.c_str());
                 ple.close();
