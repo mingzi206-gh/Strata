@@ -21,7 +21,20 @@ import struct
 import time
 
 import ctypes
+import importlib.util
 import numpy as np
+
+# Import exact bit-planar S_K codecs & MSE-optimal clipping from Strata/tools/squant/codecs.py
+_THIS_DIR = Path(__file__).resolve().parent
+_CODECS_PATH = next((p for p in (_THIS_DIR / "squant" / "codecs.py", _THIS_DIR / "sk_codecs_ref.py", _THIS_DIR / "codecs.py") if p.is_file()), None)
+assert _CODECS_PATH is not None, "Missing Strata/tools/squant/codecs.py"
+_spec = importlib.util.spec_from_file_location("_strata_sk_codecs", _CODECS_PATH)
+assert _spec and _spec.loader
+_sk_mod = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_sk_mod)
+ID_TO_NAME = _sk_mod.ID_TO_NAME
+decode_sk = _sk_mod.decode_sk
+encode_sk = _sk_mod.encode_sk
 
 try:
     import zstandard as _zstd_mod
@@ -86,93 +99,13 @@ def align16k(n: int) -> int:
 
 
 def decode_sk_matrix(raw: bytes, n_sb: int, code: int) -> np.ndarray:
-    """Decode [n_sb * 256] S_K superblocks into float32 [n_sb, 4, 64] matching q4_codec.hpp."""
-    sbb = SB_BYTES[code]
-    arr = np.frombuffer(raw, dtype=np.uint8).reshape(n_sb, sbb)
-    d_scale = arr[:, :2].copy().view(np.float16).astype(np.float32)  # [n_sb, 1]
-    u_sub = arr[:, 2:6].astype(np.float32) / 255.0                   # [n_sb, 4]
-    eff = (d_scale * u_sub)[:, :, None]                              # [n_sb, 4, 1]
-    pay = arr[:, 6:]                                                 # [n_sb, payload]
-
-    if code == 8:
-        q = pay.view(np.int8).astype(np.float32).reshape(n_sb, 4, 64)
-        return q * eff
-    if code == 4:
-        lo = (pay & 0x0F).astype(np.float32)
-        hi = ((pay >> 4) & 0x0F).astype(np.float32)
-        q = np.empty((n_sb, 256), dtype=np.float32)
-        q[:, 0::2] = lo
-        q[:, 1::2] = hi
-        return (q.reshape(n_sb, 4, 64) - 7.5) * eff
-    if code == 2:
-        q = np.empty((n_sb, 256), dtype=np.float32)
-        q[:, 0::4] = pay & 0x03
-        q[:, 1::4] = (pay >> 2) & 0x03
-        q[:, 2::4] = (pay >> 4) & 0x03
-        q[:, 3::4] = (pay >> 6) & 0x03
-        return (q.reshape(n_sb, 4, 64) - 1.5) * eff
-    # Generic bit-packed unsigned codes (S3_K, S5_K, S6_K): LSB-first bit stream per superblock
-    bits = SK_BITS[code]
-    unpacked = np.unpackbits(pay, axis=1, bitorder="little")[:, : 256 * bits]
-    unpacked = unpacked.reshape(n_sb, 256, bits)
-    weights = (1 << np.arange(bits, dtype=np.uint32))
-    q = (unpacked.astype(np.uint32) * weights).sum(axis=2).astype(np.float32)
-    return (q.reshape(n_sb, 4, 64) - SK_HALF[code]) * eff
+    """Decode [n_sb * 256] S_K superblocks using exact Strata bit-planar codec (codecs.py)."""
+    return decode_sk(raw, ID_TO_NAME[code])
 
 
 def encode_sk_matrix(w: np.ndarray, code: int) -> bytes:
-    """Encode float32 [n_sb, 4, 64] into exact S_K superblocks (code in {2, 3, 4, 5, 6, 8})."""
-    n_sb = w.shape[0]
-    sbb = SB_BYTES[code]
-    out = np.zeros((n_sb, sbb), dtype=np.uint8)
-
-    if code == 8:
-        max_q = 127.0
-    else:
-        max_q = SK_HALF[code]
-
-    # Per-group (64-weight) max abs -> per-superblock fp16 D + 4 x u8 sub-scales u[0..3]
-    g_max = np.max(np.abs(w), axis=2)                      # [n_sb, 4]
-    g_scale = g_max / max_q                                # [n_sb, 4]
-    sb_d = np.max(g_scale, axis=1, keepdims=True)          # [n_sb, 1]
-    sb_d_f16 = sb_d.astype(np.float16)
-    sb_d_f32 = sb_d_f16.astype(np.float32)                 # [n_sb, 1]
-    safe_d = np.where(sb_d_f32 > 0.0, sb_d_f32, 1.0)
-    u = np.clip(np.round((g_scale / safe_d) * 255.0), 0, 255).astype(np.uint8)  # [n_sb, 4]
-    # Ensure non-zero groups have u >= 1
-    u = np.where((g_max > 0.0) & (u == 0), 1, u).astype(np.uint8)
-
-    out[:, :2] = sb_d_f16.view(np.uint8)
-    out[:, 2:6] = u
-
-    eff = sb_d_f32 * (u.astype(np.float32) / 255.0)        # [n_sb, 4]
-    inv_eff = np.where(eff > 0.0, 1.0 / eff, 0.0)[:, :, None]
-
-    if code == 8:
-        qi = np.clip(np.round(w * inv_eff), -127, 127).astype(np.int8).reshape(n_sb, 256)
-        out[:, 6:] = qi.view(np.uint8)
-        return out.tobytes()
-
-    half = SK_HALF[code]
-    max_u = (1 << SK_BITS[code]) - 1
-    qu = np.clip(np.round(w * inv_eff + half), 0, max_u).astype(np.uint8).reshape(n_sb, 256)
-
-    if code == 4:
-        out[:, 6:] = (qu[:, 0::2] & 0x0F) | ((qu[:, 1::2] & 0x0F) << 4)
-        return out.tobytes()
-    if code == 2:
-        out[:, 6:] = (
-            (qu[:, 0::4] & 0x03)
-            | ((qu[:, 1::4] & 0x03) << 2)
-            | ((qu[:, 2::4] & 0x03) << 4)
-            | ((qu[:, 3::4] & 0x03) << 6)
-        )
-        return out.tobytes()
-
-    bits = SK_BITS[code]
-    bit_planes = ((qu[:, :, None] >> np.arange(bits, dtype=np.uint8)) & 1).reshape(n_sb, 256 * bits)
-    out[:, 6:] = np.packbits(bit_planes, axis=1, bitorder="little")
-    return out.tobytes()
+    """Encode float32 [n_sb * 256] using exact Strata bit-planar codec + MSE-optimal clipping (codecs.py)."""
+    return encode_sk(w, ID_TO_NAME[code])
 
 
 def choose_recipe_codes(recipe: str, layer: int, n_layers: int, rank: int, cur_gu: int, cur_dn: int) -> tuple[int, int]:
