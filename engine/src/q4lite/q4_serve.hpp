@@ -318,16 +318,26 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         const int limit = std::min(q.max_new, std::max(0, room));
         const double t_req = now_s();
 
-        // ---- prefix reuse
+        // ---- prefix reuse (exact continuation or longest prefix snapshot rollback)
         int common = 0;
         {
             const int m = std::min<int>(static_cast<int>(tok.size()), T0);
             while (common < m && tok[common] == q.ids[common]) ++common;
         }
         int start = 0;
-        if (fed > 0 && E.pos() == fed && common >= fed && fed < T0) start = fed;   // the resident state is a prefix of this prompt
+        if (fed > 0 && E.pos() == fed && common >= fed && fed < T0) {
+            start = fed;   // the resident state is a prefix of this prompt
+        } else if (common >= 256 && common < T0 && bypass == res_bypass) {
+            const int best = E.find_prefix_snapshot(std::min(common, T0 - 1));
+            if (best >= 0 && E.restore_prefix_snapshot(best, err)) {
+                start = E.pos();
+                fed = start;
+                E.invalidate_prefix_snapshots_after(start);
+            }
+        }
         if (start > 0 && bypass != res_bypass) start = 0;
         if (start == 0) {
+            E.clear_prefix_snapshots();
             E.reset();
             fed = 0;
         }
@@ -342,6 +352,16 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         bool cancelled = false;
         int last_off = 0, last_n = 0;   // the last prefill chunk: the drafter's rows need it once the first token is known
         lg.clear();
+        auto pick_snap_slot = [&]() -> int {
+            int empty = -1, oldest = 0, min_pos = 1 << 30;
+            for (int k = 0; k < Q4Engine::kMaxPrefixSnaps; ++k) {
+                const int p = E.prefix_snapshot_pos(k);
+                if (p <= 0) { empty = k; break; }
+                if (p == done) return k;
+                if (p < min_pos) { min_pos = p; oldest = k; }
+            }
+            return empty >= 0 ? empty : oldest;
+        };
         while (done < T0) {
             const int n = std::min(cfg.chunk, T0 - done);
             const bool last = done + n >= T0;
@@ -359,6 +379,10 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             }
             done += n;
             fed = done;
+            if (done >= 256 && (last || (done % std::max(1024, cfg.chunk)) == 0)) {
+                std::string snap_err;
+                E.save_prefix_snapshot(pick_snap_slot(), snap_err);   // best-effort: keeps rolling prefix checkpoints for future branching prompts
+            }
             const double ms = (now_s() - t0) * 1000.0;
             proto("PP %d %d %.0f %.1f", done, T0, ms, (done - start) / std::max(1e-9, ms / 1000.0));
             if (!last && in.stop.load()) { cancelled = true; break; }

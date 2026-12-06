@@ -143,6 +143,15 @@ struct Q4Engine::Impl {
     std::vector<uint32_t> pre_rows;
     int32_t pre_ctx[2] = {0, 0};
     bool pre_valid = false;
+    struct PrefixSnap {
+        int pos = 0;
+        void* mix_buf = nullptr;
+        size_t mix_bytes = 0;
+        float* ple_hist = nullptr;
+        size_t ple_bytes = 0;
+        int32_t ple_ctx[2] = {0, 0};
+    };
+    PrefixSnap prefix_snaps[Q4Engine::kMaxPrefixSnaps];
     int V = 0;
 };
 
@@ -357,6 +366,11 @@ void Q4Engine::destroy() {
     }
     if (I.d_keep) { cudaFree(I.d_keep); I.d_keep = nullptr; }
     if (I.d_p0) { cudaFree(I.d_p0); I.d_p0 = nullptr; }
+    for (int k = 0; k < Q4Engine::kMaxPrefixSnaps; ++k) {
+        if (I.prefix_snaps[k].mix_buf) { cudaFree(I.prefix_snaps[k].mix_buf); I.prefix_snaps[k].mix_buf = nullptr; I.prefix_snaps[k].mix_bytes = 0; }
+        if (I.prefix_snaps[k].ple_hist) { cudaFree(I.prefix_snaps[k].ple_hist); I.prefix_snaps[k].ple_hist = nullptr; I.prefix_snaps[k].ple_bytes = 0; }
+        I.prefix_snaps[k].pos = 0;
+    }
     I.graph_ready = false;
     if (I.mix) { I.mix->destroy(); I.mix.reset(); }
     if (I.loop) { I.loop->destroy(); I.loop.reset(); }
@@ -510,6 +524,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         const bool sh_tc = N > 1 && sh_min && gpu::dense_gemm(e.sh_gate.p, e.sh_gate.code, e.sh_gate.rows, e.sh_gate.cols, e.sh_gate.qp, e.sh_gate.ep, I.xr, N, I.sh_a, c.I_shared, s2) &&
                            gpu::dense_gemm(e.sh_up.p, e.sh_up.code, e.sh_up.rows, e.sh_up.cols, e.sh_up.qp, e.sh_up.ep, I.xr, N, I.shr, c.I_shared, s2);
         if (sh_tc) gpu::swiglu_mul(I.sh_a, I.shr, I.sh_a, static_cast<size_t>(N) * c.I_shared, s2);   // prefill batches: two tensor-core GEMMs + the SwiGLU
+        else if (N <= 4 && e.sh_gate.qp && e.sh_up.qp) gpu::gemv2_swiglu_s8_split(e.sh_gate.qp, e.sh_gate.ep, e.sh_up.qp, e.sh_up.ep, c.I_shared, D, I.xr, N, I.sh_a, c.I_shared, s2);
         else L::gemv2_swiglu_s8(e.sh_gate.p, e.sh_up.p, c.I_shared, D, I.xr, N, 0.0f, false, I.sh_a, c.I_shared, s2);
         L::fwht128(I.sh_a, I.shr, N, c.I_shared, s2);
         gemv_dense(e.sh_down, I.shr, N, I.sh_y, D, s2);
@@ -525,7 +540,11 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (m_->d_usage) elastic_count_route(I.ridx, N * c.top_k, il, c.n_exp, m_->d_usage, st);   // Q4-ELASTIC: the usage of the experts, counted on the device
         if (opt.profile) sec("router_shared");
         if (m_->stager && !m_->stager->stage(il, N * c.top_k, I.ridx, st, stage_err) && stage_err.empty()) stage_err = "expert staging failed";   // the SSD tier: the selected experts become addressable
-        moe_routed(*m_, I.moe, I.win_mode ? 0 : opt.moe_tc_min_n, il, N, I.ridx, I.xr, I.gu, I.act, I.ye, st);
+        static const int win_grp = [] {
+            const char* e = std::getenv("STRATA_Q4_WIN_GRP");
+            return e && e[0] ? std::atoi(e) : 0;   // opt-in grouped MoE in verify windows (on gfx1100 96MB L3, per-pair k_gemv beats k_grouped<16> at N<=4)
+        }();
+        moe_routed(*m_, I.moe, I.win_mode ? win_grp : opt.moe_tc_min_n, il, N, I.ridx, I.xr, I.gu, I.act, I.ye, st);
         if (opt.profile) sec("moe_routed");
         if (two) cudaStreamWaitEvent(st, I.ev_join, 0);
         if (fuse_inject) gpu::moe_merge_inject(I.ye, I.rw, I.sh_y, I.sg, I.raw, c.top_k, D, c.hc, I.h, st);   // decode graph, one token: h += y * inject weights directly
@@ -1118,6 +1137,80 @@ bool Q4Engine::spec_commit(int n_keep, std::string& err) {
     pos_ = I.spec_pos0 + n_keep;
     I.gdn_pos_dirty = true;   // the next graph decode re-syncs the mixers' host position counters
     return true;
+}
+
+bool Q4Engine::save_prefix_snapshot(int snap_slot, std::string& err) {
+    if (!p_ || !m_ || snap_slot < 0 || snap_slot >= kMaxPrefixSnaps) { err = "save_prefix_snapshot: invalid slot"; return false; }
+    Impl& I = *p_;
+    if (I.cur != 0 || pos_ <= 0 || !I.mix) { err = "save_prefix_snapshot: invalid engine state"; return false; }
+    auto& sn = I.prefix_snaps[snap_slot];
+    if (!I.mix->save_prefix_snap(sn.mix_buf, sn.mix_bytes, I.s, err)) return false;
+    if (I.ple_hist) {
+        const Q4Cfg& c = m_->cfg;
+        const size_t hb = sizeof(float) * static_cast<size_t>(c.hcD()) * (c.ple_conv_k - 1) * c.ngram;
+        if (!sn.ple_hist || sn.ple_bytes < hb) {
+            if (sn.ple_hist) { cudaFree(sn.ple_hist); sn.ple_hist = nullptr; sn.ple_bytes = 0; }
+            if (!cu_ok(cudaMalloc(&sn.ple_hist, hb), "prefix ple_hist", err)) return false;
+            sn.ple_bytes = hb;
+        }
+        if (!cu_ok(cudaMemcpyAsync(sn.ple_hist, I.ple_hist, hb, cudaMemcpyDeviceToDevice, I.s), "prefix ple save", err)) return false;
+    }
+    if (!cu_ok(cudaStreamSynchronize(I.s), "save_prefix_snapshot sync", err)) return false;
+    sn.ple_ctx[0] = I.ple_ctx[0];
+    sn.ple_ctx[1] = I.ple_ctx[1];
+    sn.pos = pos_;
+    return true;
+}
+
+bool Q4Engine::restore_prefix_snapshot(int snap_slot, std::string& err) {
+    if (!p_ || !m_ || snap_slot < 0 || snap_slot >= kMaxPrefixSnaps) { err = "restore_prefix_snapshot: invalid slot"; return false; }
+    Impl& I = *p_;
+    const auto& sn = I.prefix_snaps[snap_slot];
+    if (I.cur != 0 || sn.pos <= 0 || !sn.mix_buf || !I.mix) { err = "restore_prefix_snapshot: empty slot"; return false; }
+    if (!I.mix->load_prefix_snap(sn.mix_buf, sn.pos, I.s, err)) return false;
+    if (I.ple_hist && sn.ple_hist && sn.ple_bytes > 0) {
+        if (!cu_ok(cudaMemcpyAsync(I.ple_hist, sn.ple_hist, sn.ple_bytes, cudaMemcpyDeviceToDevice, I.s), "prefix ple load", err)) return false;
+    }
+    if (!cu_ok(cudaStreamSynchronize(I.s), "restore_prefix_snapshot sync", err)) return false;
+    I.ple_ctx[0] = sn.ple_ctx[0];
+    I.ple_ctx[1] = sn.ple_ctx[1];
+    I.pre_valid = false;
+    I.hint.clear();
+    I.spec_open = false;
+    if (static_cast<int>(I.ids_hist.size()) > sn.pos) I.ids_hist.resize(static_cast<size_t>(sn.pos));
+    pos_ = sn.pos;
+    I.gdn_pos_dirty = true;
+    return true;
+}
+
+int Q4Engine::find_prefix_snapshot(int max_pos) const {
+    if (!p_) return -1;
+    int best = -1, best_pos = 0;
+    for (int k = 0; k < kMaxPrefixSnaps; ++k) {
+        const int p = p_->prefix_snaps[k].pos;
+        if (p > 0 && p <= max_pos && p > best_pos) {
+            best_pos = p;
+            best = k;
+        }
+    }
+    return best;
+}
+
+void Q4Engine::invalidate_prefix_snapshots_after(int pos) {
+    if (!p_) return;
+    for (int k = 0; k < kMaxPrefixSnaps; ++k) {
+        if (p_->prefix_snaps[k].pos > pos) p_->prefix_snaps[k].pos = 0;
+    }
+}
+
+void Q4Engine::clear_prefix_snapshots() {
+    if (!p_) return;
+    for (int k = 0; k < kMaxPrefixSnaps; ++k) p_->prefix_snaps[k].pos = 0;
+}
+
+int Q4Engine::prefix_snapshot_pos(int snap_slot) const {
+    if (!p_ || snap_slot < 0 || snap_slot >= kMaxPrefixSnaps) return 0;
+    return p_->prefix_snaps[snap_slot].pos;
 }
 
 }  // namespace strata::q4lite

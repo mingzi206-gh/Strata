@@ -281,6 +281,62 @@ public:
         if (k == 0) verify_mode_ = false;
         if (k < static_cast<int>(kes_.size()) && kes_[k]) kes_[k]->shrink_to_initial();
     }
+
+    bool save_prefix_snap(void*& buf, size_t& bytes, cudaStream_t s, std::string& err) override {
+        if (!m_) { err = "save_prefix_snap: not initialized"; return false; }
+        auto al = [](size_t x) { return (x + 15) & ~size_t(15); };
+        const int hi = nl_ * T_;
+        const size_t g_s = gdn_state_bytes(gs_), g_h = gdn_hist_bytes(gs_);
+        const size_t a_tail = static_cast<size_t>(3) * as_.ixd * sizeof(float), a_bp = sizeof(int32_t);
+        size_t need = 0;
+        for (int i = 0; i < hi; ++i) {
+            if (gdn_[i].st.S) need += al(g_s) + al(g_h);
+            if (attn_state_present(attn_[i].st)) need += al(a_tail) + al(a_bp);
+        }
+        if (!buf || bytes < need) {
+            if (buf) { cudaFree(buf); buf = nullptr; bytes = 0; }
+            MX_CK(cudaMalloc(&buf, need), err);
+            bytes = need;
+        }
+        uint8_t* p = static_cast<uint8_t*>(buf);
+        for (int i = 0; i < hi; ++i) {
+            if (gdn_[i].st.S) {
+                MX_CK(cudaMemcpyAsync(p, gdn_[i].st.S, g_s, cudaMemcpyDeviceToDevice, s), err); p += al(g_s);
+                MX_CK(cudaMemcpyAsync(p, gdn_[i].st.hist, g_h, cudaMemcpyDeviceToDevice, s), err); p += al(g_h);
+            }
+            if (attn_state_present(attn_[i].st)) {
+                MX_CK(cudaMemcpyAsync(p, attn_[i].st.ix_tail, a_tail, cudaMemcpyDeviceToDevice, s), err); p += al(a_tail);
+                MX_CK(cudaMemcpyAsync(p, attn_[i].st.ix_block_pos, a_bp, cudaMemcpyDeviceToDevice, s), err); p += al(a_bp);
+            }
+        }
+        return true;
+    }
+
+    bool load_prefix_snap(const void* buf, int pos, cudaStream_t s, std::string& err) override {
+        if (!m_ || !buf) { err = "load_prefix_snap: invalid state"; return false; }
+        auto al = [](size_t x) { return (x + 15) & ~size_t(15); };
+        const int hi = nl_ * T_;
+        const size_t g_s = gdn_state_bytes(gs_), g_h = gdn_hist_bytes(gs_);
+        const size_t a_tail = static_cast<size_t>(3) * as_.ixd * sizeof(float), a_bp = sizeof(int32_t);
+        const uint8_t* p = static_cast<const uint8_t*>(buf);
+        for (int i = 0; i < hi; ++i) {
+            if (gdn_[i].st.S) {
+                MX_CK(cudaMemcpyAsync(gdn_[i].st.S, p, g_s, cudaMemcpyDeviceToDevice, s), err); p += al(g_s);
+                MX_CK(cudaMemcpyAsync(gdn_[i].st.hist, p, g_h, cudaMemcpyDeviceToDevice, s), err); p += al(g_h);
+                gdn_[i].pending = false;
+                gdn_[i].vb.n = 0;
+            }
+            if (attn_state_present(attn_[i].st)) {
+                MX_CK(cudaMemcpyAsync(attn_[i].st.ix_tail, p, a_tail, cudaMemcpyDeviceToDevice, s), err); p += al(a_tail);
+                MX_CK(cudaMemcpyAsync(attn_[i].st.ix_block_pos, p, a_bp, cudaMemcpyDeviceToDevice, s), err); p += al(a_bp);
+                attn_[i].vb.n = 0;
+            }
+            pos_[i] = pos;
+            pending_n_[i] = 0;
+        }
+        verify_mode_ = false;
+        return true;
+    }
     // one decode token per row r of x [B][D]: row r belongs to slot slots[r] at position pos[r].  The projections run once over the B rows (the weights are read once);
     // only the recurrences / attention run per slot, on that slot's state (the kernels of the single-slot path, N = 1: the same arithmetic as a lone request)
     bool gdn_batch(int il, const float* x, const float* xr, int B, const int* slots_of, const int* pos_of, float* y, cudaStream_t s, std::string& err) override {

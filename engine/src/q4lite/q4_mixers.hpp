@@ -29,6 +29,9 @@ public:
     // speculative verify support (MTP): state after the first n_keep of the last forward()'s N tokens (positions pos0 .. pos0 + n_keep - 1)
     virtual void checkpoint() {}                                    // snapshot of the state before a verify batch
     virtual bool rollback(int pos0, int n_keep, std::string&) { (void)pos0; (void)n_keep; return false; }
+    // prefix snapshot support (multi-turn / branching prompt cache): save/restore recurrent GDN state + conv hist + attn indexer tail for slot 0 (KV pools stay in place)
+    virtual bool save_prefix_snap(void*& buf, size_t& bytes, cudaStream_t s, std::string& err) { (void)buf; (void)bytes; (void)s; err = "prefix snap: not supported"; return false; }
+    virtual bool load_prefix_snap(const void* buf, int pos, cudaStream_t s, std::string& err) { (void)buf; (void)pos; (void)s; err = "prefix snap: not supported"; return false; }
     virtual size_t state_bytes() const { return 0; }
     // ---- batch slots (--parallel N, EngineOptions::slots): independent sequences, each with its own GDN / conv / KV state.  set_slot(k) picks the slot every later call (gdn, attn, graph /
     // window calls, ensure_ctx) works on; reset_slot(k) empties one slot (reset() empties all).  gdn_batch / attn_batch run ONE decode token of each of B rows from different slots:

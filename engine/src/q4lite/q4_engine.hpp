@@ -115,6 +115,16 @@ public:
     // test hook: named intermediates "L<il>.<tag>" of the last forward() when opt.capture: [N][width] floats
     const std::map<std::string, std::vector<float>>& captures() const { return cap_; }
     std::string profile_report(bool reset = true);
+
+    // ---- prefix snapshot cache (slot 0): save/restore GDN recurrent state + attn indexer tail + PLE conv history so branching/edited prompts skip shared-prefix prefill
+    bool save_prefix_snapshot(int snap_slot, std::string& err);
+    bool restore_prefix_snapshot(int snap_slot, std::string& err);
+    int find_prefix_snapshot(int max_pos) const;
+    void invalidate_prefix_snapshots_after(int pos);
+    void clear_prefix_snapshots();
+    int prefix_snapshot_pos(int snap_slot) const;
+    static constexpr int kMaxPrefixSnaps = 4;
+
     EngineOptions opt;
     double last_forward_ms = 0;
 

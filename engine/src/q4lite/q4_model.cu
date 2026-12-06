@@ -280,7 +280,7 @@ bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
         add(L.hc_mlp.down); add(L.hc_mlp.up); add(L.hc_mlp.inject);
         add(L.gdn.out);
         add(L.attn.q); add(L.attn.k); add(L.attn.v); add(L.attn.o); add(L.attn.ix_qk);
-        add(L.moe.sh_down);
+        add(L.moe.sh_gate); add(L.moe.sh_up); add(L.moe.sh_down);
         add(L.ple.key); add(L.ple.value);
     }
     uint64_t need = 0;

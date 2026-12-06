@@ -319,4 +319,100 @@ void gemv_s8_split(const int8_t* q, const float* ep, int rows, int K, const floa
     }
 }
 
+namespace {
+
+template <int WPR, int UNR, int NT>
+__global__ void __launch_bounds__(128) k_s8_swiglu_split(const int8_t* __restrict__ qg, const float* __restrict__ epg,
+                                                         const int8_t* __restrict__ qu, const float* __restrict__ epu,
+                                                         int rows, int K, const float* __restrict__ x, float* __restrict__ out, int out_stride) {
+    constexpr int RPB = 4 / WPR;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row_in_block = warp / WPR, part = warp % WPR;
+    const int row = blockIdx.x * RPB + row_in_block;
+    const int nsb = K >> 8;
+    float accg[NT], accu[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) { accg[t] = 0.0f; accu[t] = 0.0f; }
+    if (row < rows) {
+        const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
+        const int8_t* qgr = qg + static_cast<size_t>(row) * K;
+        const float* egr = epg + static_cast<size_t>(row) * (K >> 6);
+        const int8_t* qur = qu + static_cast<size_t>(row) * K;
+        const float* eur = epu + static_cast<size_t>(row) * (K >> 6);
+#pragma unroll UNR
+        for (int sb = part; sb < nsb; sb += WPR) {
+            const float effg = egr[sb * 4 + g];
+            const float effu = eur[sb * 4 + g];
+            const uint2 wg = *reinterpret_cast<const uint2*>(qgr + sb * 256 + idx0);
+            const uint2 wu = *reinterpret_cast<const uint2*>(qur + sb * 256 + idx0);
+            const uint32_t wwg[2] = {wg.x, wg.y};
+            const uint32_t wwu[2] = {wu.x, wu.y};
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const float4* xp = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * K + sb * 256 + idx0);
+                const float4 xa = xp[0], xb = xp[1];
+                const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+                float sg = 0.0f, su = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    sg += static_cast<float>(static_cast<int8_t>((wwg[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * xs[j];
+                    su += static_cast<float>(static_cast<int8_t>((wwu[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * xs[j];
+                }
+                accg[t] += effg * sg;
+                accu[t] += effu * su;
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) {
+            accg[t] += __shfl_xor_sync(0xFFFFFFFFu, accg[t], off);
+            accu[t] += __shfl_xor_sync(0xFFFFFFFFu, accu[t], off);
+        }
+    }
+    if constexpr (WPR == 1) {
+        if (lane == 0 && row < rows) {
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const float gv = accg[t];
+                out[static_cast<size_t>(t) * out_stride + row] = (gv / (1.0f + expf(-gv))) * accu[t];
+            }
+        }
+    } else {
+        __shared__ float part_g[4][NT];
+        __shared__ float part_u[4][NT];
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            if (lane == 0) { part_g[warp][t] = accg[t]; part_u[warp][t] = accu[t]; }
+        }
+        __syncthreads();
+        if (lane == 0 && part == 0 && row < rows) {
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                float gv = part_g[warp][t], uv = part_u[warp][t];
+#pragma unroll
+                for (int p = 1; p < WPR; ++p) { gv += part_g[warp + p][t]; uv += part_u[warp + p][t]; }
+                out[static_cast<size_t>(t) * out_stride + row] = (gv / (1.0f + expf(-gv))) * uv;
+            }
+        }
+    }
+}
+
+template <int NT>
+void launch_swiglu(const int8_t* qg, const float* epg, const int8_t* qu, const float* epu, int rows, int K, const float* x, float* out, int out_stride, cudaStream_t s) {
+    k_s8_swiglu_split<1, 4, NT><<<(rows + 3) / 4, 128, 0, s>>>(qg, epg, qu, epu, rows, K, x, out, out_stride);
+}
+
+}  // namespace
+
+void gemv2_swiglu_s8_split(const int8_t* qg, const float* epg, const int8_t* qu, const float* epu, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+    switch (N) {
+        case 1: launch_swiglu<1>(qg, epg, qu, epu, rows, K, x, out, out_stride, s); break;
+        case 2: launch_swiglu<2>(qg, epg, qu, epu, rows, K, x, out, out_stride, s); break;
+        case 3: launch_swiglu<3>(qg, epg, qu, epu, rows, K, x, out, out_stride, s); break;
+        default: launch_swiglu<4>(qg, epg, qu, epu, rows, K, x, out, out_stride, s); break;
+    }
+}
+
 }  // namespace strata::q4lite::gpu
