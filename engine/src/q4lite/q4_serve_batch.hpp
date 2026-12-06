@@ -79,8 +79,17 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             while (common < m && s.tok[common] == q.ids[common]) ++common;
         }
         int start = 0;
-        if (s.fed > 0 && E.pos() == s.fed && common >= s.fed && s.fed < T0) start = s.fed;
-        if (start == 0) { E.reset(); s.fed = 0; }
+        if (s.fed > 0 && E.pos() == s.fed && common >= s.fed && s.fed < T0) {
+            start = s.fed;
+        } else if (common >= 256 && common < T0) {
+            const int best = E.find_prefix_snapshot(std::min(common, T0 - 1));
+            if (best >= 0 && E.restore_prefix_snapshot(best, err)) {
+                start = E.pos();
+                s.fed = start;
+                E.invalidate_prefix_snapshots_after(start);
+            }
+        }
+        if (start == 0) { E.clear_prefix_snapshots(); E.reset(); s.fed = 0; }
         if (spec) spec->resume_at(start);
         s.tok.assign(q.ids.begin(), q.ids.end());
         if (start > 0) proto("RESUME %d", start);
@@ -88,6 +97,16 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         int done = start, last_off = 0, last_n = 0;
         bool cancelled = false;
         std::vector<float> lg;
+        auto pick_snap_slot = [&]() -> int {
+            int empty = -1, oldest = 0, min_pos = 1 << 30;
+            for (int k = 0; k < Q4Engine::kMaxPrefixSnaps; ++k) {
+                const int p = E.prefix_snapshot_pos(k);
+                if (p <= 0) { empty = k; break; }
+                if (p == done) return k;
+                if (p < min_pos) { min_pos = p; oldest = k; }
+            }
+            return empty >= 0 ? empty : oldest;
+        };
         while (done < T0) {
             const int n = std::min(cfg.chunk, T0 - done);
             const bool last = done + n >= T0;
@@ -99,6 +118,10 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             }
             done += n;
             s.fed = done;
+            if (done >= 256 && (last || (done % std::max(1024, cfg.chunk)) == 0)) {
+                std::string snap_err;
+                E.save_prefix_snapshot(pick_snap_slot(), snap_err);
+            }
             const double ms = (now_s() - t0) * 1000.0;
             proto("PP %d %d %.0f %.1f", done, T0, ms, (done - start) / std::max(1e-9, ms / 1000.0));
             if (!last && in.stop.load()) { cancelled = true; break; }
@@ -149,7 +172,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             s.fed = E.pos();
         }
         const double decode_ms = (now_s() - t1) * 1000.0;
-        if (std::string(finish) == "nonfinite") { s.tok.clear(); s.fed = 0; E.reset(); if (spec) spec->reset(); }
+        if (std::string(finish) == "nonfinite") { s.tok.clear(); s.fed = 0; E.clear_prefix_snapshots(); E.reset(); if (spec) spec->reset(); }
         proto("STAT prefetch_hit=0 h2d_mb_per_tok=%.2f ssd_mb_per_tok=0 decode_tps=%.2f prefill_tps=%.1f", cfg.h2d_mb_per_tok, made > 1 ? (made - 1) / std::max(1e-9, decode_ms / 1000.0) : 0.0,
               T0 - start > 0 ? (T0 - start) / std::max(1e-9, prompt_ms / 1000.0) : 0.0);
         proto("DONE %d %d %.1f %.1f %s 0 0 %d 0 0", made, T0, prompt_ms, decode_ms, finish, start);
@@ -210,6 +233,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         int start = 0;
         if (s.fed > 0 && E.slot_pos(k) == s.fed && common >= s.fed && s.fed < T0) start = s.fed;
         E.select_slot(k);
+        if (k == 0) E.clear_prefix_snapshots();   // slot 0 is about to diverge in batch mode: drop solo prefix snapshots
         if (start == 0) { E.reset(); s.fed = 0; }
         if (k == 0 && spec) spec->reset();   // slot 0 is about to move without the drafter
         s.tok.assign(q.ids.begin(), q.ids.end());
