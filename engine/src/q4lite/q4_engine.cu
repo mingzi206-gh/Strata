@@ -1005,7 +1005,8 @@ bool Q4Engine::forward_segments(const int* slots, const int* lens, const int* wa
     return ok;
 }
 
-bool Q4Engine::window_ok(int N) const { return m_ && p_->mix && p_->cur == 0 && p_->graphs && N >= 2 && N <= 16 && N <= opt.max_tokens && N <= opt.logits_rows && p_->mix->window_graph_ok(N); }
+// Allow eager window verify/commit when graphs are disabled (body_verify/body_commit already support !I.graphs).
+bool Q4Engine::window_ok(int N) const { return m_ && p_->mix && p_->cur == 0 && N >= 2 && N <= 16 && N <= opt.max_tokens && N <= opt.logits_rows && p_->mix->window_graph_ok(N); }
 
 bool Q4Engine::spec_launch(const int* ids, int N, std::string& err, bool sample) {
     Impl& I = *p_;

@@ -237,7 +237,7 @@ int main(int argc, char** argv) {
     // HIP: the serve loop's speculative rounds (SpecDecoder) run on the verify-window GRAPHS, which are off by default on HIP (plain decode is faster without them while the shared expert forks a
     // second stream).  Without them window_ok() is false and every request decodes plain although the drafter is loaded (#7882: spec=mtp in INFO, no speed-up, no drafts).  With the drafter on, run
     // the graphs on one stream (the two-stream fork/join breaks hipGraph, 46 vs 129 tok/s greedy MTP on the R9700; one stream + graphs = plain decode speed).  An explicit setting wins.
-    if (o.serve && !o.mtp.empty() && o.spec > 0) {
+    if (!o.mtp.empty() && o.spec > 0) {
 #ifdef _WIN32
         if (!std::getenv("STRATA_Q4_GRAPH")) _putenv_s("STRATA_Q4_GRAPH", "1");
         if (!std::getenv("STRATA_Q4_ONE_STREAM")) _putenv_s("STRATA_Q4_ONE_STREAM", "1");
@@ -450,6 +450,9 @@ int main(int argc, char** argv) {
         if (!mtp.load(mf, o.device, err)) { std::fprintf(stderr, "MTP load: %s\n", err.c_str()); return 1; }
         if (!mtp.init(model, eo, eng.stream(), err)) { std::fprintf(stderr, "MTP init: %s\n", err.c_str()); return 1; }
         mtp.profile = eo.profile;
+#if defined(STRATA_USE_HIP)
+        if (const char* g = std::getenv("STRATA_Q4_GRAPH"); g && g[0] == '0') mtp.set_graphs(false);
+#endif
         mtp.set_head_rows(o.mtp_vocab);
         if (o.mtp_screen && !mtp.load_screen(f, err)) { std::fprintf(stderr, "MTP screen: %s\n", err.c_str()); return 1; }
         std::printf("%s\n", mtp.report().c_str());

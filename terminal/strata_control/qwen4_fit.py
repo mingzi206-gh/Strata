@@ -14,6 +14,8 @@ marked ESTIMATE so a lane that measures can change one line.
 
 from __future__ import annotations
 
+import os
+
 GIB = 1 << 30
 GIB_TO_GB = 1.073741824
 
@@ -260,6 +262,9 @@ def ple_for(build: str, ram_gib: float | None, vram_gib: float | None = None, *,
     """The PLE table: Q4 unless the memory also holds Q8_0.  A discrete card: the RAM must hold the Q8_0 table, the experts that spill (none when the build fits the card) and the system, with
     PLE_Q8_RAM_EXTRA_GIB over.  A unified pool: the pool must hold the model, Q8_0, the work and K/V memory, and UMA_RESERVE_GIB; on Strix Halo (PLE on SSD / host side, or a 96/32 BIOS carve-out
     where `vram_gib > ram_gib`) Windows host RAM must also be at least IGPU_PLE_Q8_MIN_RAM_GIB (40 GiB).  A .strata tier on a Mac reads the table from the disk: Q4 (the smaller download)."""
+    forced = os.environ.get("STRATA_QWEN4_PLE", "").strip().upper()
+    if forced in ("Q4", "Q8"):
+        return forced
     if metal:
         return "Q4"
     if unified:
@@ -423,6 +428,10 @@ def advise(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx
         warnings.append(f"{build} is bigger than this PC's memory suits (the rule recommends {rec['build']}).")
     if p == "Q8" and ple not in PLE_BYTES and mode == "drive":
         p = "Q4"
+    dl_probe = disk_gb(b, p, vision, mtp, loop) + (METAL_STRATA_DISK_EXTRA_GB[b] if metal else 0.0)
+    if p == "Q8" and ple not in PLE_BYTES and disk_free_gb is not None and disk_free_gb < dl_probe + DISK_MARGIN_GB:
+        p = "Q4"
+        warnings.append(f"Auto-selected PLE-Q4 instead of PLE-Q8_0 to fit within {disk_free_gb:.1f} GB free disk.")
     files = [model_file_of(b), ple_file_of(p)] + (["Qwen4-35B-A3B-Vision.strata"] if vision else []) + (["Qwen4-35B-A3B-MTP.strata"] if mtp else []) + (["Qwen4-35B-A3B-Loop.safetensors"] if loop else [])
     dl = disk_gb(b, p, vision, mtp, loop) + (METAL_STRATA_DISK_EXTRA_GB[b] if metal else 0.0)       # (a Mac also writes the converted dense GGUF)
     if disk_free_gb is not None and disk_free_gb < dl + DISK_MARGIN_GB:

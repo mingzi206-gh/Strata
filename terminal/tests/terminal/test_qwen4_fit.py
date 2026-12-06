@@ -175,6 +175,23 @@ class Rule(unittest.TestCase):
         self.assertTrue(low["warnings"])
         small_disk = T.advise(24, 64, disk_free_gb=10)
         self.assertTrue(any("free" in w for w in small_disk["warnings"]))
+        self.assertEqual(small_disk["ple"], "Q4")
+
+    def test_ple_q4_env_lock_and_tight_disk_fallback(self):
+        from unittest import mock
+        # Tight cloud workspace (~48.6 GB) with ample RAM must auto-fallback Q8 -> Q4
+        tight = T.advise(48, 128, build="Balanced", vision=False, mtp=True, disk_free_gb=48.6)
+        self.assertEqual(tight["ple"], "Q4")
+        self.assertIn("Qwen4-35B-A3B-PLE-Q4.gguf", tight["files"])
+        self.assertTrue(any("PLE-Q4" in w for w in tight["warnings"]))
+        # Explicit --ple Q8 still wins when requested
+        explicit_q8 = T.advise(48, 128, build="Balanced", ple="Q8", vision=False, mtp=True, disk_free_gb=48.6)
+        self.assertEqual(explicit_q8["ple"], "Q8")
+        # STRATA_QWEN4_PLE=Q4 locks Q4 even when disk and RAM are abundant
+        with mock.patch.dict("os.environ", {"STRATA_QWEN4_PLE": "Q4"}):
+            self.assertEqual(T.recommend(48, 128)["ple"], "Q4")
+            locked = T.advise(48, 128, disk_free_gb=500)
+            self.assertEqual(locked["ple"], "Q4")
 
     def test_the_persons_build_wins_and_a_too_big_one_is_a_warning_not_a_refusal(self):
         a = T.advise(12, 64, build="Ultra")
