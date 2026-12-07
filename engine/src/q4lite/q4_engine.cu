@@ -525,7 +525,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         cudaStream_t s2 = two ? I.s2 : st;
         if (two) { cudaEventRecord(I.ev_fork, st); cudaStreamWaitEvent(s2, I.ev_fork, 0); }
 #if defined(STRATA_USE_HIP)
-        const bool sh_min = gpu::g_pf_i8_dense > 0 && N >= 32;   // HIP: only the shared expert uses the int8 WMMA GEMM (the trunk projections stay on Ling's fp16 WMMA GEMM, which is faster there: R9700)
+        const bool sh_min = gpu::g_pf_i8_dense > 0 && N >= 16;   // HIP: shared expert int8 WMMA from N >= 16 (covers B=8 K=1 batched MTP verify)
 #else
         const bool sh_min = gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n;
 #endif
