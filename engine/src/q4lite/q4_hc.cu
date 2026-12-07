@@ -193,12 +193,12 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_m(const float* __restrict__ t
     }
 }
 
-// HIP multi-token variant (NT = 2..4): combines DPB=4 positions/block with cross-token q_up weight reuse in one block (grid D / DPB, 256 threads).
-// Warps 0..(2*NT-1) compute all NT tokens' silu + FWHT-128 in parallel (1x FWHT latency, 0 extra passes), while q_up / epu are loaded once up front.
+// HIP multi-token variant (NT = 2..16): combines DPB=4 positions/block with cross-token q_up weight reuse in one block (grid D / DPB, 256 threads).
+// For NT <= 4 all FWHT-128 passes run in parallel across warps 0..(2*NT-1); for NT = 5..16 the 8 warps loop over the 2*NT halves while q_up / epu are loaded ONCE per block (saving 8x..16x q_up VRAM reads in batch decode).
 template <int DPB, int NT>
 __global__ void __launch_bounds__(256) k_hc_up_mix_mn(const float* __restrict__ t_all, const int8_t* __restrict__ qu, const float* __restrict__ epu, const float* __restrict__ hn_all, int hc, int D,
                                                       float inv_hc, float* __restrict__ x_all) {
-    static_assert(NT >= 2 && NT <= 4, "k_hc_up_mix_mn requires 2 <= NT <= 4 so 2*NT <= 8 warps");
+    static_assert(NT >= 2 && NT <= 16, "k_hc_up_mix_mn supports 2 <= NT <= 16");
     constexpr int IT = DPB / 2;
     __shared__ float trot[NT][256];
     __shared__ float part[NT][DPB * 4];
@@ -214,8 +214,8 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_mn(const float* __restrict__ 
         eff[it] = epu[static_cast<size_t>(row) * 4 + g];
         w[it] = *reinterpret_cast<const uint2*>(qu + static_cast<size_t>(row) * 256 + idx0);
     }
-    if (warp < 2 * NT) {   // all NT tokens' FWHT-128 run concurrently across warps 0..(2*NT-1)
-        const int tk = warp >> 1, half = warp & 1;
+    for (int widx = warp; widx < 2 * NT; widx += 8) {
+        const int tk = widx >> 1, half = widx & 1;
         const float* t = t_all + static_cast<size_t>(tk) * 256;
         float v[4];
 #pragma unroll
@@ -241,8 +241,8 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_mn(const float* __restrict__ 
         }
     }
     __syncthreads();
-    if (threadIdx.x < NT * DPB) {
-        const int tk = threadIdx.x / DPB, p = threadIdx.x % DPB;
+    for (int idx = threadIdx.x; idx < NT * DPB; idx += 256) {
+        const int tk = idx / DPB, p = idx % DPB;
         float sum = 0.0f;
         for (int cc = 0; cc < 4; ++cc) sum += part[tk][p * 4 + cc];   // fixed order over the branches (hc == 4)
         x_all[static_cast<size_t>(tk) * D + blockIdx.x * DPB + p] = sum / static_cast<float>(hc);
@@ -600,9 +600,24 @@ void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, co
 #if defined(STRATA_USE_HIP)
     if (D % 4 == 0) {
         if (hc == 4) {
-            if (N == 2) { k_hc_up_mix_mn<4, 2><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return; }
-            if (N == 3) { k_hc_up_mix_mn<4, 3><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return; }
-            if (N == 4) { k_hc_up_mix_mn<4, 4><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return; }
+            switch (N) {
+                case 2: k_hc_up_mix_mn<4, 2><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return;
+                case 3: k_hc_up_mix_mn<4, 3><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return;
+                case 4: k_hc_up_mix_mn<4, 4><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return;
+                case 5: k_hc_up_mix_mn<4, 5><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return;
+                case 6: k_hc_up_mix_mn<4, 6><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return;
+                case 7: k_hc_up_mix_mn<4, 7><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return;
+                case 8: k_hc_up_mix_mn<4, 8><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return;
+                case 9: k_hc_up_mix_mn<4, 9><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return;
+                case 10: k_hc_up_mix_mn<4, 10><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return;
+                case 11: k_hc_up_mix_mn<4, 11><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return;
+                case 12: k_hc_up_mix_mn<4, 12><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return;
+                case 13: k_hc_up_mix_mn<4, 13><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return;
+                case 14: k_hc_up_mix_mn<4, 14><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return;
+                case 15: k_hc_up_mix_mn<4, 15><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return;
+                case 16: k_hc_up_mix_mn<4, 16><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return;
+                default: break;
+            }
         }
         k_hc_up_mix_m<4><<<dim3(D / 4, N), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x);   // 4 positions per block: 6.4 us per call against 23.6 us for the 2-position kernel (R9700; 8 positions: 17 us, 16: 7.5 us)
         return;
