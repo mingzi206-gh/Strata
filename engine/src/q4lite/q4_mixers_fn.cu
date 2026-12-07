@@ -76,12 +76,12 @@ public:
         int x_g = 0, x_a = 0;   // the Loop's extra slots
         for (int p = 1; p < T_; ++p)
             for (int il = opt.loop_core_start; il < opt.loop_core_end; ++il) (c.is_full[il] ? x_a : x_g)++;
-        // slots 1.. need no verify buffers (MTP runs in slot 0 only)
-        const size_t per_gdn_nv = per_gdn - al(gdn_verify_bytes(gs_)), per_attn_nv = per_attn - al(attn_verify_bytes(as_));
-        KW_ = S_ > 1 ? std::min(8, S_) : 0;   // worker streams of the batched recurrences, each with its own N = 1 scratch
-        const size_t wscr = static_cast<size_t>(KW_) * (al(gdn_scratch_bytes(gs_, 1)) + al(attn_scratch_bytes(as_, 1, max_ctx_)) + al(attn_decode_dev_bytes()));
+        // allocate verify buffers for all batch slots so batched MTP can verify and roll back every slot independently
+        KW_ = S_ > 1 ? std::min(8, S_) : 0;   // worker streams of the batched recurrences, each with its own N <= 4 scratch (supports both N=1 batch decode and K=1..3 batched MTP verify/rollback)
+        constexpr int kWMax = 4;
+        const size_t wscr = static_cast<size_t>(KW_) * (al(gdn_scratch_bytes(gs_, kWMax)) + al(attn_scratch_bytes(as_, kWMax, max_ctx_)) + al(attn_decode_dev_bytes()));
         total = proj + gsc + asc + al(attn_decode_dev_bytes()) + al(attn_win_dev_bytes(as_)) + per_gdn * (n_g + x_g) + per_attn * (n_a + x_a) +
-                static_cast<size_t>(S_ - 1) * (per_gdn_nv * n_g + per_attn_nv * n_a) + wscr;
+                static_cast<size_t>(S_ - 1) * (per_gdn * n_g + per_attn * n_a) + wscr;
         MX_CK(cudaMalloc(&arena_, total), err);
         arena_bytes_ = total;
         uint8_t* p = (uint8_t*) arena_;
@@ -106,8 +106,8 @@ public:
         for (int k = 0; k < KW_; ++k) {
             MX_CK(cudaStreamCreateWithFlags(&wst_[k], cudaStreamNonBlocking), err);
             MX_CK(cudaEventCreateWithFlags(&wev_[k], cudaEventDisableTiming), err);
-            if (!gdn_scratch_assign(gs_, 1, take(gdn_scratch_bytes(gs_, 1)), wg_[k])) { err = "gdn worker scratch"; return false; }
-            if (!attn_scratch_assign(as_, 1, max_ctx_, take(attn_scratch_bytes(as_, 1, max_ctx_)), wa_[k])) { err = "attn worker scratch"; return false; }
+            if (!gdn_scratch_assign(gs_, kWMax, take(gdn_scratch_bytes(gs_, kWMax)), wg_[k])) { err = "gdn worker scratch"; return false; }
+            if (!attn_scratch_assign(as_, kWMax, max_ctx_, take(attn_scratch_bytes(as_, kWMax, max_ctx_)), wa_[k])) { err = "attn worker scratch"; return false; }
             if (!attn_decode_dev_assign(take(attn_decode_dev_bytes()), wd_[k])) { err = "attn worker decode buffers"; return false; }
         }
         int n_attn_seen = 0, np = 0;
@@ -174,7 +174,7 @@ public:
                     if (!attn_verify_assign(as_, take(attn_verify_bytes(as_)), a.vb)) { err = "attn verify"; return false; }
                 }
             }
-        for (int k = 1; k < S_; ++k) {   // the batch slots 1..S-1: the same layers again, no verify buffers (T_ == 1 here: no Loop)
+        for (int k = 1; k < S_; ++k) {   // the batch slots 1..S-1: the same layers again, with verify buffers for batched MTP (T_ == 1 here: no Loop)
             int n_seen = 0;
             for (int il = 0; il < nl; ++il) {
                 const int sl = il + k * nl;
@@ -183,6 +183,7 @@ public:
                     g.st.S = (float*) take(gdn_state_bytes(gs_));
                     g.st.hist = (float*) take(gdn_hist_bytes(gs_));
                     g.w = gdn_[il].w;
+                    if (!gdn_verify_assign(gs_, take(gdn_verify_bytes(gs_)), g.vb)) { err = "gdn verify (slot)"; return false; }
                 } else {
                     A& a = attn_[sl];
                     if (ke_) {
@@ -192,6 +193,7 @@ public:
                         ++n_seen;
                     } else if (!attn_state_assign(as_, max_ctx_, take(attn_state_bytes(as_, max_ctx_)), a.st)) { err = "attn state (slot)"; return false; }
                     a.w = attn_[il].w;
+                    if (!attn_verify_assign(as_, take(attn_verify_bytes(as_)), a.vb)) { err = "attn verify (slot)"; return false; }
                 }
             }
         }
@@ -405,14 +407,30 @@ public:
         gemv_dense(W.z, xr, N, pj_z_, c.val_dim(), s);
         if (N <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
         else { L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, N, pj_b_, s); }
-        for (int j = 0; j < nseg; ++j) {
+        bool small_segs = (nseg > 1);
+        for (int j = 0; j < nseg && small_segs; ++j) if (nn[j] > 4) small_segs = false;
+        auto run_one_gdn = [&](int j, int k, cudaStream_t st, std::string& e) -> bool {
             const int sl = il + slots_of[j] * nl_ * T_;
             G& g = gdn_[sl];
-            if (!g.st.S) { err = "gdn_seg: layer " + std::to_string(il) + " is not a GDN layer"; return false; }
-            if (g.pending) { err = "gdn_seg: a speculative window is open in slot " + std::to_string(slots_of[j]); return false; }
+            if (!g.st.S) { e = "gdn_seg: layer " + std::to_string(il) + " is not a GDN layer"; return false; }
+            if (g.pending) { e = "gdn_seg: a speculative window is open in slot " + std::to_string(slots_of[j]); return false; }
             const size_t r = static_cast<size_t>(row0[j]);
-            if (!gdn_run(gs_, g.w, g.st, gsc_, pj_qkv_ + r * c.conv_dim(), pj_z_ + r * c.val_dim(), pj_a_ + r * gs_.hv, pj_b_ + r * gs_.hv, nn[j], pj_y_ + r * c.val_dim(), s, err)) return false;
-            pos_[sl] = pos_of[j] + nn[j];
+            GdnScratch& sc = k >= 0 ? wg_[k] : gsc_;
+            if (verify_mode_ && nn[j] > 1) {
+                if (nn[j] > kGdnVerifyMax) { e = "gdn_seg: a verify window holds at most 16 tokens"; return false; }
+                if (!gdn_verify(gs_, g.w, g.st, sc, g.vb, pj_qkv_ + r * c.conv_dim(), pj_z_ + r * c.val_dim(), pj_a_ + r * gs_.hv, pj_b_ + r * gs_.hv, nn[j], pj_y_ + r * c.val_dim(), st, e)) return false;
+                g.pending = true;
+                pending_n_[sl] = nn[j];
+            } else {
+                if (!gdn_run(gs_, g.w, g.st, sc, pj_qkv_ + r * c.conv_dim(), pj_z_ + r * c.val_dim(), pj_a_ + r * gs_.hv, pj_b_ + r * gs_.hv, nn[j], pj_y_ + r * c.val_dim(), st, e)) return false;
+                pos_[sl] = pos_of[j] + nn[j];
+            }
+            return true;
+        };
+        if (small_segs) {
+            if (!for_rows(nseg, s, err, run_one_gdn)) return false;
+        } else {
+            for (int j = 0; j < nseg; ++j) if (!run_one_gdn(j, -1, s, err)) return false;
         }
         L::fwht128(pj_y_, pj_r_, N, c.val_dim(), s);
         gemv_dense(W.out, pj_r_, N, y, D_, s);
@@ -428,15 +446,26 @@ public:
         gemv_dense(W.k, xr, N, pj_k_, c.kv_dim(), s);
         gemv_dense(W.v, xr, N, pj_v_, c.kv_dim(), s);
         gemv_dense(W.ix_qk, xr, N, pj_ix_, as_.ix_width(), s);
-        for (int j = 0; j < nseg; ++j) {
+        bool small_segs = (nseg > 1);
+        for (int j = 0; j < nseg && small_segs; ++j) if (nn[j] > 4) small_segs = false;
+        auto run_one_attn = [&](int j, int k, cudaStream_t st, std::string& e) -> bool {
             const int sl = il + slots_of[j] * nl_ * T_;
             A& a = attn_[sl];
-            if (!attn_state_present(a.st)) { err = "attn_seg: layer " + std::to_string(il) + " is not an attention layer"; return false; }
-            if (a.pending) { err = "attn_seg: a speculative window is open in slot " + std::to_string(slots_of[j]); return false; }
-            if (pos_of[j] != pos_[sl]) { err = "attn_seg: slot " + std::to_string(slots_of[j]) + " position " + std::to_string(pos_of[j]) + " does not continue layer " + std::to_string(il) + " at " + std::to_string(pos_[sl]); return false; }
+            if (!attn_state_present(a.st)) { e = "attn_seg: layer " + std::to_string(il) + " is not an attention layer"; return false; }
+            if (a.pending) { e = "attn_seg: a speculative window is open in slot " + std::to_string(slots_of[j]); return false; }
+            if (pos_of[j] != pos_[sl]) { e = "attn_seg: slot " + std::to_string(slots_of[j]) + " position " + std::to_string(pos_of[j]) + " does not continue layer " + std::to_string(il) + " at " + std::to_string(pos_[sl]); return false; }
             const size_t r = static_cast<size_t>(row0[j]);
-            if (!attn_run(as_, a.w, a.st, asc_, pj_q_ + r * 2 * c.q_dim(), pj_k_ + r * c.kv_dim(), pj_v_ + r * c.kv_dim(), pj_ix_ + r * as_.ix_width(), nn[j], pos_of[j], pj_o_ + r * c.q_dim(), s, err, opt_, nullptr)) return false;
-            pos_[sl] = pos_of[j] + nn[j];
+            const bool vm = verify_mode_ && nn[j] > 1;
+            if (vm && nn[j] > kAttnVerifyMax) { e = "attn_seg: a verify window holds at most 16 tokens"; return false; }
+            AttnScratch& sc = k >= 0 ? wa_[k] : asc_;
+            if (!attn_run(as_, a.w, a.st, sc, pj_q_ + r * 2 * c.q_dim(), pj_k_ + r * c.kv_dim(), pj_v_ + r * c.kv_dim(), pj_ix_ + r * as_.ix_width(), nn[j], pos_of[j], pj_o_ + r * c.q_dim(), st, e, opt_, vm ? &a.vb : nullptr)) return false;
+            if (vm) { a.pending = true; pending_n_[sl] = nn[j]; } else pos_[sl] = pos_of[j] + nn[j];
+            return true;
+        };
+        if (small_segs) {
+            if (!for_rows(nseg, s, err, run_one_attn)) return false;
+        } else {
+            for (int j = 0; j < nseg; ++j) if (!run_one_attn(j, -1, s, err)) return false;
         }
         L::fwht128(pj_o_, pj_r_, N, c.q_dim(), s);
         gemv_dense(W.o, pj_r_, N, y, D_, s);
@@ -613,6 +642,35 @@ public:
         cudaDeviceSynchronize();
         verify_mode_ = false;
         return true;
+    }
+
+    bool rollback_slots(const int* slots_of, const int* pos0, const int* n_keep, int B, cudaStream_t s, std::string& err) override {
+        cudaStream_t st_main = s ? s : own_;
+        auto rb_one = [&](int j, int k, cudaStream_t st, std::string& e) -> bool {
+            const int base = slots_of[j] * nl_ * T_;
+            GdnScratch& gsc = k >= 0 ? wg_[k] : gsc_;
+            AttnScratch& asc = k >= 0 ? wa_[k] : asc_;
+            for (int il = base; il < base + nl_ * T_; ++il) {
+                G& g = gdn_[il];
+                if (g.pending) {
+                    if (n_keep[j] > g.vb.n) { e = "rollback_slots: n_keep exceeds the window"; return false; }
+                    if (!gdn_commit(gs_, g.w, g.st, gsc, g.vb, n_keep[j], st, e)) return false;
+                    g.pending = false;
+                    pos_[il] = pos0[j] + n_keep[j];
+                }
+                A& a = attn_[il];
+                if (a.pending) {
+                    if (n_keep[j] > a.vb.n) { e = "rollback_slots: n_keep exceeds the window"; return false; }
+                    if (!attn_rollback(as_, a.w, a.st, asc, a.vb, n_keep[j], st, e, opt_)) return false;
+                    a.pending = false;
+                    pos_[il] = pos0[j] + n_keep[j];
+                }
+            }
+            return true;
+        };
+        const bool ok = for_rows(B, st_main, err, rb_one);
+        verify_mode_ = false;
+        return ok;
     }
 
     size_t state_bytes() const override { return arena_bytes_; }

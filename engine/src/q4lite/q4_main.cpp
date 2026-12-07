@@ -340,7 +340,11 @@ int main(int argc, char** argv) {
     int slots_asked = std::max(1, std::min(o.parallel, o.max_tokens));
     if (!o.loop_file.empty() || o.loop_passes >= 2) { if (slots_asked > 1) std::fprintf(stderr, "q4lite: --parallel %d: the Loop runs with one slot\n", slots_asked); slots_asked = 1; }
     eo.slots = slots_asked;
-    if (slots_asked > 1 && eo.logits_rows < slots_asked) eo.logits_rows = std::max(16, slots_asked);
+    if (slots_asked > 1) {
+        const int spec_mult = o.spec > 0 ? (1 + std::min(3, o.spec)) : 1;
+        const int need = std::min(eo.max_tokens, std::max(16, slots_asked * spec_mult));
+        if (eo.logits_rows < need) eo.logits_rows = need;
+    }
     eo.profile = o.profile || std::getenv("STRATA_Q4_PROFILE") != nullptr;
     KvElastic kv_el;
     if (el_mode) { eo.kv_elastic = &kv_el; eo.kv_init_cells = (slots_asked > 1 && !o.kv_init_set) ? std::min(o.kv_init_cells, 1024) : o.kv_init_cells; }   // --parallel: 1024 cells per slot at start, the pools grow with each slot's context

@@ -57,6 +57,10 @@ __global__ void clamp_ids_kernel(const int* __restrict__ ids, int limit, int n, 
 __global__ void gather_token_kernel(const int* __restrict__ ids, const int* __restrict__ idx, int* __restrict__ out) {
     if (threadIdx.x == 0) *out = ids[*idx];
 }
+__global__ void gather_tokens_kernel(const int* __restrict__ ids, const int* __restrict__ idx, int n, int* __restrict__ out) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = ids[idx[i]];
+}
 __global__ void swiglu_kernel(const float* __restrict__ g, const float* __restrict__ u, int n, float* __restrict__ out) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) { const float a = g[i]; out[i] = a / (1.0f + expf(-a)) * u[i]; }
@@ -86,15 +90,18 @@ struct Q4Mtp::Impl {
     const GpuModel* tgt = nullptr;
     cudaStream_t s = nullptr;
     int M = 0, max_ctx = 0;
+    int nslots = 1, slot_max_ctx = 0;
     int last_n = 0;
     AttnShape as;
     AttnState ast;
+    std::vector<AttnState> asts;
     AttnScratch asc;
     AttnOptions aopt;
     void* arena = nullptr;      // scratch + KV
     size_t arena_bytes = 0;
     int* d_ids = nullptr;
     int* d_arg = nullptr;
+    float *R_in = nullptr, *slot_R_last = nullptr;
     float *E = nullptr, *Ex = nullptr, *en = nullptr, *e2 = nullptr, *HN = nullptr, *H2 = nullptr, *Rm = nullptr, *hn = nullptr, *u = nullptr, *t = nullptr, *raw = nullptr, *x = nullptr,
           *y = nullptr, *xr = nullptr, *pq = nullptr, *pk = nullptr, *pv = nullptr, *pix = nullptr, *po = nullptr, *rlog = nullptr, *rw = nullptr, *shg = nullptr, *shu = nullptr,
           *sha = nullptr, *shy = nullptr, *sg = nullptr, *gu = nullptr, *act = nullptr, *ye = nullptr, *lg = nullptr, *xlast = nullptr;
@@ -292,21 +299,24 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
     I.s = stream;
     I.M = std::max(eo.max_tokens, 16);
     I.max_ctx = (eo.max_ctx + 3) / 4 * 4;
+    I.nslots = std::max(1, eo.slots);
+    I.slot_max_ctx = I.nslots > 1 ? std::min(I.max_ctx, 32768) : I.max_ctx;
     I.as.nh = c.n_head; I.as.nkv = c.n_kv; I.as.hd = c.head_dim; I.as.n_rot = c.rope_dim;
     I.as.ixh = c.ix_heads; I.as.ixd = c.ix_dim; I.as.ixb = c.ix_group; I.as.ix_budget = c.ix_budget;
-    const size_t M = I.M, D = c.D, HD = c.hcD();
+    const size_t M = I.M, D = c.D, HD = c.hcD(), S = static_cast<size_t>(I.nslots);
     auto al = [](size_t x) { return (x + 255) & ~size_t(255); };
     const size_t fl[] = {M * D, M * D, M * D, M * D, M * HD, M * HD, M * HD, M * HD, M * HD, M * c.hc_rank, M * c.hc, M * D, M * D, M * D,
                          M * 2 * c.q_dim(), M * c.kv_dim(), M * c.kv_dim(), M * I.as.ix_width(), M * c.q_dim(), M * c.n_exp, M * c.top_k, M * c.I_shared, M * c.I_shared, M * c.I_shared,
-                         M * D, M, M * c.top_k * 2 * c.I_moe, M * c.top_k * c.I_moe, M * c.top_k * D, static_cast<size_t>(c.V), D};
+                         M * D, M, M * c.top_k * 2 * c.I_moe, M * c.top_k * c.I_moe, M * c.top_k * D, S * static_cast<size_t>(c.V), S * D};
     float** fp[] = {&I.E, &I.Ex, &I.en, &I.e2, &I.HN, &I.H2, &I.Rm, &I.hn, &I.u, &I.t, &I.raw, &I.x, &I.y, &I.xr, &I.pq, &I.pk, &I.pv, &I.pix, &I.po, &I.rlog, &I.rw, &I.shg, &I.shu, &I.sha,
                     &I.shy, &I.sg, &I.gu, &I.act, &I.ye, &I.lg, &I.xlast};
     static_assert(sizeof(fl) / sizeof(fl[0]) == sizeof(fp) / sizeof(fp[0]), "scratch table");
     size_t total = al(M * 4) * 2 + al(M * c.top_k * 4);   // d_ids, d_arg, ridx
     for (size_t n : fl) total += al(n * 4);
     const size_t asc_b = al(attn_scratch_bytes(I.as, I.M, I.max_ctx)), ast_b = al(attn_state_bytes(I.as, I.max_ctx));
+    const size_t ast_slot_b = I.nslots > 1 ? al(attn_state_bytes(I.as, I.slot_max_ctx)) : 0;
     const size_t win_b = al(attn_win_dev_bytes(I.as)), vb_b = al(attn_verify_bytes(I.as));
-    total += asc_b + ast_b + win_b + vb_b + al(HD * 4) + al(64 * 4);
+    total += asc_b + ast_b + static_cast<size_t>(I.nslots - 1) * ast_slot_b + win_b + vb_b + al(S * HD * 4) + al(M * HD * 4) + al(S * HD * 4) + al(64 * 4);
     if (!cu_ok(cudaMalloc(&I.arena, total), "cudaMalloc (MTP scratch + KV)", err)) return false;
     I.arena_bytes = total;
     uint8_t* p = static_cast<uint8_t*>(I.arena);
@@ -317,8 +327,14 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
     for (size_t i = 0; i < sizeof(fl) / sizeof(fl[0]); ++i) *fp[i] = static_cast<float*>(take(fl[i] * 4));
     if (!attn_scratch_assign(I.as, I.M, I.max_ctx, take(asc_b), I.asc)) { err = "MTP attn scratch"; return false; }
     if (!attn_state_assign(I.as, I.max_ctx, take(ast_b), I.ast)) { err = "MTP attn state"; return false; }
+    I.asts.resize(I.nslots);
+    I.asts[0] = I.ast;
+    for (int k = 1; k < I.nslots; ++k)
+        if (!attn_state_assign(I.as, I.slot_max_ctx, take(ast_slot_b), I.asts[k])) { err = "MTP attn state (slot)"; return false; }
     if (!attn_win_dev_assign(I.as, take(win_b), I.win) || !attn_verify_assign(I.as, take(vb_b), I.vb)) { err = "MTP attn window buffers"; return false; }
-    I.Rsel = static_cast<float*>(take(HD * 4));
+    I.Rsel = static_cast<float*>(take(S * HD * 4));
+    I.R_in = static_cast<float*>(take(M * HD * 4));
+    I.slot_R_last = static_cast<float*>(take(S * HD * 4));
     {
         int* ip = static_cast<int*>(take(64 * 4));
         I.d_dr = ip; I.d_pn = ip + 8; I.d_pos = ip + 16; I.d_report = ip + 24;
@@ -369,10 +385,29 @@ void Q4Mtp::destroy() {
 void Q4Mtp::reset() {
     Impl& I = *p_;
     if (!I.arena) return;
-    attn_state_reset(I.as, I.ast, I.s);
+    for (int k = 0; k < I.nslots; ++k) attn_state_reset(I.as, I.asts[k], I.s);
     cudaStreamSynchronize(I.s);
     I.last_n = 0;
 }
+
+int Q4Mtp::slots() const { return p_ ? p_->nslots : 1; }
+int Q4Mtp::slot_max_ctx() const { return p_ ? p_->slot_max_ctx : 0; }
+void Q4Mtp::reset_slot(int k) {
+    Impl& I = *p_;
+    if (!I.arena || k < 0 || k >= I.nslots) return;
+    attn_state_reset(I.as, I.asts[k], I.s);
+}
+bool Q4Mtp::save_slot_stream(int k, const float* d_R_row, std::string& err) {
+    Impl& I = *p_;
+    if (!I.arena || k < 0 || k >= I.nslots) { err = "MTP save_slot_stream: invalid slot"; return false; }
+    const size_t HD = static_cast<size_t>(I.c.hcD());
+    return cu_ok(cudaMemcpyAsync(I.slot_R_last + static_cast<size_t>(k) * HD, d_R_row, HD * sizeof(float), cudaMemcpyDeviceToDevice, I.s), "MTP save_slot_stream", err);
+}
+const float* Q4Mtp::slot_stream(int k) const {
+    const Impl& I = *p_;
+    return (I.arena && k >= 0 && k < I.nslots) ? (I.slot_R_last + static_cast<size_t>(k) * I.c.hcD()) : nullptr;
+}
+const float* Q4Mtp::selected_streams() const { return p_ ? p_->Rsel : nullptr; }
 
 uint64_t Q4Mtp::bytes() const { return p_->warena_bytes + p_->expert_bytes + p_->arena_bytes; }
 std::string Q4Mtp::report() const {
@@ -508,6 +543,101 @@ bool Q4Mtp::step(const float* d_R, const int* toks, int n, int pos0, int* next_t
     return okf;
 }
 
+bool Q4Mtp::step_segments(const int* slots_of, const float* d_R, const int* src_row0, const int* toks, const int* lens, const int* pos0, int B, int* next_toks, std::string& err) {
+    Impl& I = *p_;
+    if (!I.arena) { err = "Q4Mtp::step_segments before init"; return false; }
+    if (B < 1 || B > I.nslots) { err = "MTP step_segments: B out of range"; return false; }
+    int n = 0;
+    std::vector<int> row0(B);
+    for (int j = 0; j < B; ++j) {
+        const int k = slots_of[j];
+        if (k < 0 || k >= I.nslots) { err = "MTP step_segments: slot out of range"; return false; }
+        if (lens[j] < 1) { err = "MTP step_segments: empty segment"; return false; }
+        const int lim = (k == 0 ? I.max_ctx : I.slot_max_ctx);
+        if (pos0[j] < 0 || pos0[j] + lens[j] > lim) { err = "MTP step_segments: context full in slot " + std::to_string(k); return false; }
+        row0[j] = n;
+        n += lens[j];
+    }
+    if (n > I.M) { err = "MTP step_segments: total tokens " + std::to_string(n) + " > M " + std::to_string(I.M); return false; }
+    const Q4Cfg& c = I.c;
+    cudaStream_t s = I.s;
+    const int D = c.D, HD = c.hcD();
+    const float* d_R_use = d_R;
+    if (src_row0) {
+        for (int j = 0; j < B; ++j) {
+            if (!cu_ok(cudaMemcpyAsync(I.R_in + static_cast<size_t>(row0[j]) * HD, d_R + static_cast<size_t>(src_row0[j]) * HD,
+                                       static_cast<size_t>(lens[j]) * HD * sizeof(float), cudaMemcpyDeviceToDevice, s),
+                       "MTP gather R", err))
+                return false;
+        }
+        d_R_use = I.R_in;
+    }
+    if (!cu_ok(cudaMemcpyAsync(I.d_ids, toks, static_cast<size_t>(n) * sizeof(int), cudaMemcpyHostToDevice, s), "MTP seg ids H2D", err)) return false;
+    if (I.emb_dev) {
+        clamp_ids_kernel<<<1, 256, 0, s>>>(I.d_ids, I.emb_rows, n, I.d_embids);
+        L::embed_s8k(I.emb_dev, D, I.d_embids, n, I.E, s);
+    } else {
+        L::embed_s8k(I.tgt->embed.p, D, I.d_ids, n, I.E, s);
+    }
+    L::fwht128(I.E, I.Ex, n, D, s);
+    rms_rows_kernel<<<n, 256, 0, s>>>(I.Ex, I.emb_n1, D, c.eps, I.en);
+    L::gemv_f32(I.fc_emb, D, D, I.en, n, I.e2, s);
+    rms_rows_kernel<<<n, 256, 0, s>>>(d_R_use, I.hid_n1, HD, c.eps, I.HN);
+    L::gemv_f32(I.fc_hid, D, D, I.HN, n * c.hc, I.H2, s);
+    add_bcast_kernel<<<dim3((HD + 255) / 256, n), 256, 0, s>>>(I.H2, I.e2, c.hc, D, I.Rm);
+    I.hc_read(I.ahc, I.Rm, n, true, I.x);
+    L::gemv_f32(I.wq, 2 * c.q_dim(), D, I.x, n, I.pq, s);
+    L::gemv_f32(I.wk, c.kv_dim(), D, I.x, n, I.pk, s);
+    L::gemv_f32(I.wv, c.kv_dim(), D, I.x, n, I.pv, s);
+    L::gemv_f32(I.w_ix, I.as.ix_width(), D, I.x, n, I.pix, s);
+    for (int j = 0; j < B; ++j) {
+        const size_t r = static_cast<size_t>(row0[j]);
+        if (!attn_run(I.as, I.aw, I.asts[slots_of[j]], I.asc, I.pq + r * 2 * c.q_dim(), I.pk + r * c.kv_dim(), I.pv + r * c.kv_dim(), I.pix + r * I.as.ix_width(),
+                      lens[j], pos0[j], I.po + r * c.q_dim(), s, err, I.aopt, nullptr))
+            return false;
+    }
+    L::gemv_f32(I.wo, D, c.q_dim(), I.po, n, I.y, s);
+    gpu::hc_inject(I.Rm, I.y, I.raw, n, c.hc, D, s);
+    I.hc_read(I.mhc, I.Rm, n, true, I.x);
+    L::gemv_f32(I.router, c.n_exp, D, I.x, n, I.rlog, s);
+    gpu::route_topk(I.rlog, n, c.n_exp, c.top_k, c.norm_topk, I.ridx, I.rw, s);
+    L::gemv_f32(I.sh_g, c.I_shared, D, I.x, n, I.shg, s);
+    L::gemv_f32(I.sh_u, c.I_shared, D, I.x, n, I.shu, s);
+    swiglu_kernel<<<(n * c.I_shared + 255) / 256, 256, 0, s>>>(I.shg, I.shu, n * c.I_shared, I.sha);
+    L::gemv_f32(I.sh_d, D, c.I_shared, I.sha, n, I.shy, s);
+    L::gemv_f32(I.sh_gate, 1, D, I.x, n, I.sg, s);
+    L::fwht128(I.x, I.xr, n, D, s);
+    I.moe_routed(n);
+    gpu::moe_merge(I.ye, I.rw, I.shy, I.sg, n, c.top_k, D, I.y, s);
+    gpu::hc_inject(I.Rm, I.y, I.raw, n, c.hc, D, s);
+    I.last_n = n;
+    if (next_toks) {
+        for (int j = 0; j < B; ++j) {
+            const int last_r = row0[j] + lens[j] - 1;
+            if (!cu_ok(cudaMemcpyAsync(I.Rsel + static_cast<size_t>(j) * HD, I.Rm + static_cast<size_t>(last_r) * HD,
+                                       static_cast<size_t>(HD) * sizeof(float), cudaMemcpyDeviceToDevice, s),
+                       "MTP Rsel copy", err))
+                return false;
+        }
+        I.hc_read(I.fhc, I.Rsel, B, false, I.x);
+        L::fwht128(I.x, I.xlast, B, D, s);
+        if (I.use_screen && I.screen_rows > 0) {
+            gemv_dense(I.screen, I.xlast, B, I.lg, I.screen_rows, s);
+            gpu::argmax_rows_q4(I.lg, B, I.screen_rows, I.d_screen_idx, 2048, s);
+            gather_tokens_kernel<<<1, 64, 0, s>>>(I.d_screen_ids, I.d_screen_idx, B, I.d_arg);
+        } else if (I.head_rows > 0 && I.head_rows < c.V && I.tgt->head.qp && I.tgt->head.ep) {
+            gpu::gemv_s8_split(I.tgt->head.qp, I.tgt->head.ep, I.head_rows, I.tgt->head.cols, I.xlast, B, I.lg, I.head_rows, s);
+            gpu::argmax_rows_q4(I.lg, B, I.head_rows, I.d_arg, 2048, s);
+        } else {
+            gemv_dense(I.tgt->head, I.xlast, B, I.lg, c.V, s);
+            gpu::argmax_rows_q4(I.lg, B, c.V, I.d_arg, 2048, s);
+        }
+        if (!cu_ok(cudaMemcpyAsync(next_toks, I.d_arg, static_cast<size_t>(B) * sizeof(int), cudaMemcpyDeviceToHost, s), "MTP seg argmax D2H", err)) return false;
+        return cu_ok(cudaStreamSynchronize(s), "MTP step_segments", err);
+    }
+    return true;
+}
+
 // ------------------------------------------------------------------------------------------------ graph-based speculative cycle
 void Q4Mtp::set_graphs(bool on) { p_->use_graphs = on; }
 void Q4Mtp::set_head_rows(int n) { p_->head_rows = n; }
@@ -522,7 +652,7 @@ bool Q4Mtp::load_screen(const Q4File& f, std::string& err) {
     std::vector<uint8_t> raw;
     if (!f.read_tensor(*ti, 2, raw, err)) return false;
     if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_screen_ids), raw.size()), "screen ids", err) || !cu_ok(cudaMemcpy(I.d_screen_ids, raw.data(), raw.size(), cudaMemcpyHostToDevice), "screen ids H2D", err) ||
-        !cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_screen_idx), 8), "screen idx", err))
+        !cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_screen_idx), 256 * sizeof(int)), "screen idx", err))
         return false;
     if (!f.read_tensor(*th, 2, raw, err)) return false;
     if (!cu_ok(cudaMalloc(&I.screen_buf, raw.size()), "screen head", err) || !cu_ok(cudaMemcpy(I.screen_buf, raw.data(), raw.size(), cudaMemcpyHostToDevice), "screen head H2D", err)) return false;

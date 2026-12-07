@@ -79,6 +79,11 @@ public:
     // the joint read of several prompts: segment j = lens[j] consecutive tokens of slot slots[j] (distinct) from that slot's position (ids = the segments one after the other, at most max_tokens in all);
     // the logits of the last token of each segment with want[j] != 0 come back in `logits` [n][V]
     bool forward_segments(const int* slots, const int* lens, const int* want, int nseg, const int* ids, std::vector<float>* logits, std::string& err);
+    // batched speculative verify across B distinct slots: segment j = lens[j] consecutive tokens (1..16) of slot slots[j].
+    // Returns argmax_out[0..N) and/or logits [N][V] for all N = sum(lens) tokens; streams_dev() holds [N][hc*D] after layer 39.
+    // Must be followed by spec_commit_batch(n_keep, err) with 1 <= n_keep[j] <= lens[j].
+    bool forward_batch_spec(const int* slots, const int* lens, int B, const int* ids, std::vector<float>* logits, int* argmax_out, std::string& err);
+    bool spec_commit_batch(const int* n_keep, std::string& err);
     int vocab() const { return m_ ? m_->cfg.V : 0; }
     // Runs ids[0..N) at positions pos .. pos+N-1.  Logits of the LAST n_logits of them go to `logits` [n_logits][V].
     // argmax_out (optional, n_logits ints): the greedy token of each returned logits row, computed on the device (logits may then be null: no logits D2H)

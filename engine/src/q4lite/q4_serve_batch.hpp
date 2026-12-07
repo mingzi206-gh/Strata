@@ -45,6 +45,11 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         std::vector<float> colg;    // the logits of a BCO prompt's last token, kept for that BGEN (valid while the slot holds exactly that prompt: colg_ok)
         bool colg_ok = false;
         std::string held;           // a BGEN that arrived while the slot was still reading its BCO prompt
+        // batched MTP state per slot
+        int mtp_pos = 0;
+        bool mtp_has_last_r = false;
+        int dr[4] = {0, 0, 0, 0};
+        int dr_n = 0;
     };
     std::vector<Sl> sl(S);
     std::deque<int> adm;            // slots being read, oldest first
@@ -54,6 +59,71 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
     std::vector<int> cnt;
     std::unique_ptr<SpecDecoder> spec;
     if (cfg.mtp) spec.reset(new SpecDecoder(E, *cfg.mtp, cfg.spec_k));
+    const bool batch_mtp_env = [] { const char* e = std::getenv("STRATA_Q4_BATCH_MTP"); return !(e && e[0] == '0'); }();
+    const int batch_k = [&]() {
+        if (!cfg.mtp || cfg.spec_k < 1 || S < 2 || !batch_mtp_env) return 0;
+        const char* e = std::getenv("STRATA_Q4_BATCH_SPEC_K");
+        const int k = (e && e[0]) ? std::atoi(e) : 1;   // K=1 keeps N=2*B<=16 inside k_hc_up_mix_mn<4,2..16> and minimizes draft/verify overhead on gfx1100
+        return std::max(0, std::min(3, k));
+    }();
+    const bool batch_mtp = batch_k >= 1 && cfg.mtp && cfg.mtp->slots() >= S;
+    auto mtp_lim = [&](int k) -> int { return !cfg.mtp ? 0 : (k == 0 ? max_ctx : cfg.mtp->slot_max_ctx()); };
+    const int HD = 8192;   // hc * D = 4 * 2048 for Qwen4-35B-A3B (guarded by batch_mtp)
+    struct BatchDist {
+        int n = 0, id[64] = {};
+        double pr[64] = {};
+        double prob_of(int tok) const { for (int i = 0; i < n; ++i) if (id[i] == tok) return pr[i]; return 0.0; }
+        int draw(std::mt19937_64& rng, int excl = -1) const {
+            double z = 0.0;
+            for (int i = 0; i < n; ++i) if (id[i] != excl) z += pr[i];
+            if (z <= 0.0) return id[0];
+            double u = std::uniform_real_distribution<double>(0.0, z)(rng), acc = 0.0;
+            int last = id[0];
+            for (int i = 0; i < n; ++i) if (id[i] != excl) { last = id[i]; acc += pr[i]; if (u <= acc) return id[i]; }
+            return last;
+        }
+    };
+    auto make_batch_dist = [&](float* lg, const GenReq& q, const std::vector<int>& hist, BatchDist& d) {
+        apply_penalties(lg, V, q, hist, cnt);
+        if (q.temperature <= 0.0f) {
+            int best = 0;
+            for (int i = 1; i < V; ++i) if (lg[i] > lg[best]) best = i;
+            d.n = 1; d.id[0] = best; d.pr[0] = 1.0;
+            return;
+        }
+        const int K = std::min(std::max(1, q.top_k), 64);
+        int idx[64];
+        float val[64];
+        int n = 0;
+        for (int i = 0; i < V; ++i) {
+            const float v = lg[i];
+            if (n < K) {
+                int p = n++;
+                while (p > 0 && val[p - 1] < v) { val[p] = val[p - 1]; idx[p] = idx[p - 1]; --p; }
+                val[p] = v; idx[p] = i;
+            } else if (v > val[K - 1]) {
+                int p = K - 1;
+                while (p > 0 && val[p - 1] < v) { val[p] = val[p - 1]; idx[p] = idx[p - 1]; --p; }
+                val[p] = v; idx[p] = i;
+            }
+        }
+        const float invT = 1.0f / q.temperature, m = val[0];
+        double z = 0.0;
+        for (int i = 0; i < n; ++i) { d.id[i] = idx[i]; d.pr[i] = std::exp(static_cast<double>((val[i] - m) * invT)); z += d.pr[i]; }
+        int cut = n;
+        if (q.min_p > 0.0f) {
+            const double th = q.min_p * d.pr[0];
+            while (cut > 1 && d.pr[cut - 1] < th) --cut;
+        }
+        if (q.top_p < 1.0f) {
+            double acc = 0.0;
+            for (int i = 0; i < cut; ++i) { acc += d.pr[i] / z; if (acc >= q.top_p) { cut = i + 1; break; } }
+        }
+        double zc = 0.0;
+        for (int i = 0; i < cut; ++i) zc += d.pr[i];
+        for (int i = 0; i < cut; ++i) d.pr[i] /= zc;
+        d.n = cut;
+    };
     auto is_eos = [&](int t) { return std::find(cfg.eos.begin(), cfg.eos.end(), t) != cfg.eos.end(); };
     auto any_decode = [&]() { for (const Sl& s : sl) if (s.st == St::Decode) return true; return false; };
     auto any_busy = [&]() { for (const Sl& s : sl) if (s.st != St::Idle) return true; return false; };
@@ -234,7 +304,15 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         if (s.fed > 0 && E.slot_pos(k) == s.fed && common >= s.fed && s.fed < T0) start = s.fed;
         E.select_slot(k);
         if (k == 0) E.clear_prefix_snapshots();   // slot 0 is about to diverge in batch mode: drop solo prefix snapshots
-        if (start == 0) { E.reset(); s.fed = 0; }
+        if (start == 0) {
+            E.reset();
+            s.fed = 0;
+            if (batch_mtp) { cfg.mtp->reset_slot(k); s.mtp_pos = 0; }
+        } else if (batch_mtp) {
+            s.mtp_pos = start;
+        }
+        s.mtp_has_last_r = false;
+        s.dr_n = 0;
         if (k == 0 && spec) spec->reset();   // slot 0 is about to move without the drafter
         s.tok.assign(q.ids.begin(), q.ids.end());
         s.start = start;
@@ -280,8 +358,29 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
               s.T0 - s.start > 0 ? (s.T0 - s.start) / std::max(1e-9, s.prompt_ms / 1000.0) : 0.0);
         proto("DONE %d %d %.1f 0.0 %s 0 0 %d 0 0", made, s.T0, s.prompt_ms, finish, s.start);
         proto("BADM %d %d", k, goes_on ? 1 : 0);
-        if (goes_on) { s.st = St::Decode; s.t_dec0 = now_s(); }
-        else s.st = St::Idle;
+        if (goes_on) {
+            s.st = St::Decode;
+            s.t_dec0 = now_s();
+            s.dr_n = 0;
+            if (batch_mtp && s.mtp_has_last_r && s.T0 <= mtp_lim(k)) {
+                int p_last = s.T0 - 1, one = 1, d1 = 0;
+                if (cfg.mtp->step_segments(&k, cfg.mtp->slot_stream(k), nullptr, &s.pending, &one, &p_last, 1, &d1, err)) {
+                    s.mtp_pos = s.T0;
+                    s.mtp_has_last_r = false;
+                    s.dr[0] = d1;
+                    s.dr_n = 1;
+                    for (int dj = 1; dj < batch_k && s.T0 + dj <= mtp_lim(k); ++dj) {
+                        int pj = s.T0 - 1 + dj, dnext = 0;
+                        if (!cfg.mtp->step_segments(&k, cfg.mtp->selected_streams(), nullptr, &s.dr[dj - 1], &one, &pj, 1, &dnext, err)) break;
+                        s.dr[dj] = dnext;
+                        s.dr_n = dj + 1;
+                    }
+                } else {
+                    s.mtp_has_last_r = false;
+                    s.dr_n = 0;
+                }
+            }
+        } else s.st = St::Idle;
         return true;
     };
 
@@ -356,6 +455,37 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             }
             jl.clear();
             if (!E.forward_segments(jk.data(), jn.data(), jw.data(), static_cast<int>(jk.size()), jids.data(), &jl, err)) { proto("ERR forward: %s", err.c_str()); return 1; }
+            if (batch_mtp) {
+                std::vector<int> ms, mr0, ml, mp0, mt;
+                int seg_r0 = 0;
+                for (size_t j = 0; j < jk.size(); ++j) {
+                    const int k = jk[j];
+                    Sl& s = sl[k];
+                    const int prev_done = s.done, take = jn[j];
+                    if (prev_done + take <= mtp_lim(k)) {
+                        const int feed_n = jw[j] ? (take - 1) : take;
+                        if (feed_n > 0) {
+                            ms.push_back(k);
+                            mr0.push_back(seg_r0);
+                            ml.push_back(feed_n);
+                            mp0.push_back(prev_done);
+                            for (int ii = 0; ii < feed_n; ++ii) mt.push_back(s.q.ids[prev_done + ii + 1]);
+                            s.mtp_pos = prev_done + feed_n;
+                        }
+                        if (jw[j]) {
+                            std::string serr;
+                            if (cfg.mtp->save_slot_stream(k, E.streams_dev() + static_cast<size_t>(seg_r0 + take - 1) * HD, serr)) s.mtp_has_last_r = true;
+                        }
+                    }
+                    seg_r0 += take;
+                }
+                if (!ms.empty()) {
+                    std::string merr;
+                    if (!cfg.mtp->step_segments(ms.data(), E.streams_dev(), mr0.data(), mt.data(), ml.data(), mp0.data(), static_cast<int>(ms.size()), nullptr, merr)) {
+                        for (int k : ms) sl[k].mtp_has_last_r = false;
+                    }
+                }
+            }
             int lr = 0;
             const double tnow = now_s();
             bool stopped = false;
@@ -392,6 +522,20 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             if (!last) E.hint_next(s.q.ids.data() + s.done + n, std::min(cfg.chunk, s.T0 - s.done - n));
             s.lg.clear();
             if (!E.forward(s.q.ids.data() + s.done, n, last ? 1 : 0, last ? &s.lg : nullptr, err)) { proto("ERR forward: %s", err.c_str()); return 1; }
+            if (batch_mtp && s.done + n <= mtp_lim(k)) {
+                const int feed_n = last ? (n - 1) : n;
+                if (feed_n > 0) {
+                    std::vector<int> mt(feed_n);
+                    for (int ii = 0; ii < feed_n; ++ii) mt[ii] = s.q.ids[s.done + ii + 1];
+                    int p0 = s.done;
+                    std::string merr;
+                    if (cfg.mtp->step_segments(&k, E.streams_dev(), nullptr, mt.data(), &feed_n, &p0, 1, nullptr, merr)) s.mtp_pos = s.done + feed_n;
+                }
+                if (last) {
+                    std::string serr;
+                    if (cfg.mtp->save_slot_stream(k, E.streams_dev() + static_cast<size_t>(n - 1) * HD, serr)) s.mtp_has_last_r = true;
+                }
+            }
             s.done += n;
             s.fed = s.done;
             s.prompt_ms = (now_s() - s.t_prompt0) * 1000.0;
@@ -414,6 +558,171 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         }
         if (rows.empty()) continue;
         const int B = static_cast<int>(rows.size());
+        bool use_spec = false;
+        std::vector<int> w_len(B, 1), w_row0(B, 0), w_pos0(B, 0), w_ids;
+        if (batch_mtp && !(need_lg && B >= 5)) {   // avoid 16*V logits D2H + CPU sort overhead on high-B sampled batches
+            int tot_n = 0;
+            const int n_cap = std::min(E.opt.max_tokens, E.opt.logits_rows);
+            for (int r = 0; r < B; ++r) {
+                const int k = rows[r];
+                Sl& s = sl[k];
+                const int room_ctx = std::min(max_ctx, mtp_lim(k)) - s.fed;
+                const int room_lim = s.limit - s.made;
+                int kr = 0;
+                if (s.dr_n >= 1 && room_lim >= 2 && room_ctx >= 2) {
+                    kr = std::min(s.dr_n, std::min(room_lim - 1, room_ctx - 1));
+                    if (tot_n + 1 + kr + (B - 1 - r) > n_cap) kr = std::max(0, n_cap - tot_n - 1 - (B - 1 - r));
+                }
+                w_len[r] = 1 + kr;
+                w_row0[r] = tot_n;
+                w_pos0[r] = s.fed;
+                w_ids.push_back(s.pending);
+                for (int dj = 0; dj < kr; ++dj) w_ids.push_back(s.dr[dj]);
+                tot_n += w_len[r];
+                if (kr >= 1) use_spec = true;
+            }
+        }
+        if (use_spec) {
+            static const bool mtp_stats = std::getenv("STRATA_Q4_BATCH_MTP_STATS") != nullptr;
+            static long bm_rounds = 0, bm_toks = 0, bm_slots_sum = 0;
+            static double bm_ver_ms = 0, bm_com_ms = 0, bm_mtp_ms = 0;
+            const double tm0 = mtp_stats ? now_s() : 0.0;
+            const int tot_n = static_cast<int>(w_ids.size());
+            am.assign(tot_n, -1);
+            if (!E.forward_batch_spec(rows.data(), w_len.data(), B, w_ids.data(), need_lg ? &lgall : nullptr, am.data(), err)) { proto("ERR forward: %s", err.c_str()); return 1; }
+            const double tm1 = mtp_stats ? now_s() : 0.0;
+            if (rows.front() == 0 && spec) spec->reset();
+            std::vector<int> n_keep(B, 1);
+            std::vector<std::vector<int>> emitted(B);
+            std::vector<bool> ended(B, false);
+            std::vector<const char*> end_reason(B, nullptr);
+            BatchDist dist;
+            for (int r = 0; r < B; ++r) {
+                const int k = rows[r];
+                Sl& s = sl[k];
+                const int off = w_row0[r], W = w_len[r], kr = W - 1;
+                const bool sampled = need_lg && (s.q.temperature > 0.0f || s.q.has_penalty());
+                int keep = 1, next_tok = -1;
+                bool bad = false;
+                if (!sampled) {
+                    int a = 0;
+                    while (a < kr && am[off + a] == w_ids[off + 1 + a] && !is_eos(w_ids[off + 1 + a])) ++a;
+                    if (a < kr && am[off + a] == w_ids[off + 1 + a] && is_eos(w_ids[off + 1 + a])) {
+                        // accepted draft is EOS: stop right at this draft
+                        keep = a + 1;
+                        next_tok = w_ids[off + 1 + a];
+                    } else {
+                        keep = a + 1;
+                        next_tok = am[off + a];
+                    }
+                } else {
+                    std::vector<int> hist = s.tok;
+                    for (int j = 0; j < kr; ++j) {
+                        float* row = lgall.data() + static_cast<size_t>(off + j) * V;
+                        if (!finite_row(row, V)) { bad = true; break; }
+                        make_batch_dist(row, s.q, hist, dist);
+                        const int d = w_ids[off + 1 + j];
+                        const double u = std::uniform_real_distribution<double>(0.0, 1.0)(s.rng);
+                        if (u < dist.prob_of(d)) {
+                            if (is_eos(d)) { next_tok = d; break; }
+                            ++keep;
+                            hist.push_back(d);
+                            continue;
+                        }
+                        next_tok = dist.draw(s.rng, d);
+                        break;
+                    }
+                    if (!bad && next_tok < 0) {
+                        float* row = lgall.data() + static_cast<size_t>(off + kr) * V;
+                        if (!finite_row(row, V)) bad = true;
+                        else { make_batch_dist(row, s.q, hist, dist); next_tok = dist.draw(s.rng); }
+                    }
+                }
+                if (bad) {
+                    n_keep[r] = 1;
+                    ended[r] = true;
+                    end_reason[r] = "nonfinite";
+                    continue;
+                }
+                n_keep[r] = keep;
+                for (int j = 0; j < keep - 1; ++j) emitted[r].push_back(w_ids[off + 1 + j]);
+                emitted[r].push_back(next_tok);
+            }
+            if (!E.spec_commit_batch(n_keep.data(), err)) { proto("ERR spec_commit_batch: %s", err.c_str()); return 1; }
+            const double tm2 = mtp_stats ? now_s() : 0.0;
+            std::vector<int> rf_slots, rf_src, rf_toks, rf_lens, rf_pos0;
+            for (int r = 0; r < B; ++r) {
+                const int k = rows[r];
+                Sl& s = sl[k];
+                s.fed = E.slot_pos(k);
+                s.dr_n = 0;
+                if (ended[r]) { end_slot(k, end_reason[r]); continue; }
+                bool slot_done = false;
+                for (int tok_out : emitted[r]) {
+                    s.tok.push_back(tok_out);
+                    ++s.made;
+                    proto("BT %d %d", k, tok_out);
+                    if (is_eos(tok_out)) { end_slot(k, "stop"); slot_done = true; break; }
+                    if (s.made >= s.limit) { end_slot(k, "length"); slot_done = true; break; }
+                    s.pending = tok_out;
+                }
+                if (!slot_done && s.fed < mtp_lim(k)) {
+                    rf_slots.push_back(k);
+                    rf_src.push_back(w_row0[r]);
+                    rf_lens.push_back(n_keep[r]);
+                    rf_pos0.push_back(w_pos0[r]);
+                    for (int tok_out : emitted[r]) rf_toks.push_back(tok_out);
+                }
+            }
+            if (!rf_slots.empty()) {
+                const int rf_B = static_cast<int>(rf_slots.size());
+                std::vector<int> d_cur(rf_B, 0);
+                std::string merr;
+                if (cfg.mtp->step_segments(rf_slots.data(), E.streams_dev(), rf_src.data(), rf_toks.data(), rf_lens.data(), rf_pos0.data(), rf_B, d_cur.data(), merr)) {
+                    for (int j = 0; j < rf_B; ++j) {
+                        Sl& s = sl[rf_slots[j]];
+                        s.mtp_pos = rf_pos0[j] + rf_lens[j];
+                        s.dr[0] = d_cur[j];
+                        s.dr_n = 1;
+                    }
+                    std::vector<int> ones(rf_B, 1), p_next(rf_B, 0), d_next(rf_B, 0);
+                    for (int dj = 1; dj < batch_k; ++dj) {
+                        bool ok_ctx = true;
+                        for (int j = 0; j < rf_B; ++j) {
+                            p_next[j] = rf_pos0[j] + rf_lens[j] + dj - 1;
+                            if (p_next[j] + 1 > mtp_lim(rf_slots[j])) { ok_ctx = false; break; }
+                        }
+                        if (!ok_ctx) break;
+                        if (!cfg.mtp->step_segments(rf_slots.data(), cfg.mtp->selected_streams(), nullptr, d_cur.data(), ones.data(), p_next.data(), rf_B, d_next.data(), merr)) break;
+                        for (int j = 0; j < rf_B; ++j) {
+                            Sl& s = sl[rf_slots[j]];
+                            s.dr[dj] = d_next[j];
+                            s.dr_n = dj + 1;
+                        }
+                        d_cur.swap(d_next);
+                    }
+                }
+            }
+            if (mtp_stats) {
+                const double tm3 = now_s();
+                long kept_sum = 0;
+                for (int nk : n_keep) kept_sum += nk;
+                ++bm_rounds;
+                bm_toks += kept_sum;
+                bm_slots_sum += B;
+                bm_ver_ms += (tm1 - tm0) * 1000.0;
+                bm_com_ms += (tm2 - tm1) * 1000.0;
+                bm_mtp_ms += (tm3 - tm2) * 1000.0;
+                if ((bm_rounds % 25) == 0) {
+                    const double tot_ms = bm_ver_ms + bm_com_ms + bm_mtp_ms;
+                    std::fprintf(stderr, "batch_mtp: rounds=%ld avg_B=%.1f avg_keep=%.2f verify=%.1fms commit=%.1fms mtp=%.1fms eff_tps=%.1f\n",
+                                 bm_rounds, static_cast<double>(bm_slots_sum) / bm_rounds, static_cast<double>(bm_toks) / std::max(1L, bm_slots_sum),
+                                 bm_ver_ms / bm_rounds, bm_com_ms / bm_rounds, bm_mtp_ms / bm_rounds, bm_toks / std::max(1e-9, tot_ms / 1000.0));
+                    std::fflush(stderr);
+                }
+            }
+            continue;
+        }
         am.assign(B, -1);
         if (!E.forward_batch(rows.data(), ids.data(), B, need_lg ? &lgall : nullptr, err, am.data())) { proto("ERR forward: %s", err.c_str()); return 1; }
         if (rows.front() == 0 && spec) spec->reset();
@@ -421,6 +730,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             const int k = rows[r];
             Sl& s = sl[k];
             s.fed = E.slot_pos(k);
+            s.dr_n = 0;
             int next = am[r];
             if (need_lg && (s.q.temperature > 0.0f || s.q.has_penalty())) {
                 float* row = lgall.data() + static_cast<size_t>(r) * V;

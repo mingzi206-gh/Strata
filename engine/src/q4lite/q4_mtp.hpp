@@ -55,6 +55,18 @@ public:
     const float* streams() const;       // device [n][hc*D] of the last call (the drafter's own residual streams)
     const float* last_stream() const;   // the last row of streams(): the input of the next draft step
 
+    // ---- multi-slot batched MTP (--parallel N): per-slot KV caches (slots 0..slots()-1) and batched segment step across B distinct slots.
+    int slots() const;
+    int slot_max_ctx() const;
+    void reset_slot(int k);
+    bool save_slot_stream(int k, const float* d_R_row, std::string& err);
+    const float* slot_stream(int k) const;
+    const float* selected_streams() const;   // device [B][hc*D]: last row of each segment from the most recent step_segments() call
+    // Runs B segments: segment j = lens[j] consecutive rows of slot slots[j] starting at pos0[j].
+    // If src_row0 != nullptr, segment j's R rows are gathered from d_R + src_row0[j] * hcD; otherwise d_R is contiguous [0..sum(lens)).
+    // If next_toks != nullptr, computes greedy draft token for each segment's last row in one batched head GEMV and writes next_toks[0..B).
+    bool step_segments(const int* slots, const float* d_R, const int* src_row0, const int* toks, const int* lens, const int* pos0, int B, int* next_toks, std::string& err);
+
     // ---- graph-based speculative cycle (K drafts per round).  After prefill: spec_prime(pn = the first position of the next window, d1 = the first draft from the last
     // prefill step) chains the other drafts.  Each round, after Q4Engine::spec_launch(window of K + 1): spec_enqueue_wait runs (graphs) the refresh window with the true
     // residuals of the kept rows (device `keep`), the draft steps 2..K, and does the ONE host sync of the round: rep[0] = keep, rep[1 + i] = the target's token of window

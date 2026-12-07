@@ -29,6 +29,9 @@ public:
     // speculative verify support (MTP): state after the first n_keep of the last forward()'s N tokens (positions pos0 .. pos0 + n_keep - 1)
     virtual void checkpoint() {}                                    // snapshot of the state before a verify batch
     virtual bool rollback(int pos0, int n_keep, std::string&) { (void)pos0; (void)n_keep; return false; }
+    virtual bool rollback_slots(const int* slots, const int* pos0, const int* n_keep, int B, cudaStream_t s, std::string& err) {
+        (void)slots; (void)pos0; (void)n_keep; (void)B; (void)s; err = "rollback_slots: not supported"; return false;
+    }
     // prefix snapshot support (multi-turn / branching prompt cache): save/restore recurrent GDN state + conv hist + attn indexer tail for slot 0 (KV pools stay in place)
     virtual bool save_prefix_snap(void*& buf, size_t& bytes, cudaStream_t s, std::string& err) { (void)buf; (void)bytes; (void)s; err = "prefix snap: not supported"; return false; }
     virtual bool load_prefix_snap(const void* buf, int pos, cudaStream_t s, std::string& err) { (void)buf; (void)pos; (void)s; err = "prefix snap: not supported"; return false; }
