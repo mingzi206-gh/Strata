@@ -599,9 +599,11 @@ void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, co
     const float inv_hc = 1.0f / static_cast<float>(hc);
 #if defined(STRATA_USE_HIP)
     if (D % 4 == 0) {
-        if (N == 2) { k_hc_up_mix_mn<4, 2><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return; }
-        if (N == 3) { k_hc_up_mix_mn<4, 3><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return; }
-        if (N == 4) { k_hc_up_mix_mn<4, 4><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return; }
+        if (hc == 4) {
+            if (N == 2) { k_hc_up_mix_mn<4, 2><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return; }
+            if (N == 3) { k_hc_up_mix_mn<4, 3><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return; }
+            if (N == 4) { k_hc_up_mix_mn<4, 4><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return; }
+        }
         k_hc_up_mix_m<4><<<dim3(D / 4, N), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x);   // 4 positions per block: 6.4 us per call against 23.6 us for the 2-position kernel (R9700; 8 positions: 17 us, 16: 7.5 us)
         return;
     }

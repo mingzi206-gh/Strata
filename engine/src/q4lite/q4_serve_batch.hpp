@@ -81,7 +81,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         int start = 0;
         if (s.fed > 0 && E.pos() == s.fed && common >= s.fed && s.fed < T0) {
             start = s.fed;
-        } else if (common >= 256 && common < T0) {
+        } else if (common >= 256 && T0 > 1) {
             const int best = E.find_prefix_snapshot(std::min(common, T0 - 1));
             if (best >= 0 && E.restore_prefix_snapshot(best, err)) {
                 start = E.pos();

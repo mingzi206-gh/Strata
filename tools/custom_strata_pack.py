@@ -42,10 +42,19 @@ except ImportError:
     _zstd_mod = None
 
 
+def _load_libzstd():
+    for name in ("libzstd.so.1", "libzstd.dylib", "libzstd.dll", "zstd.dll"):
+        try:
+            return ctypes.CDLL(name)
+        except OSError:
+            continue
+    raise RuntimeError("Missing zstd library: run 'pip install zstandard' or install system libzstd.")
+
+
 def zstd_decompress(data: bytes) -> bytes:
     if _zstd_mod is not None:
         return _zstd_mod.ZstdDecompressor().decompress(data)
-    lib = ctypes.CDLL("libzstd.so.1")
+    lib = _load_libzstd()
     lib.ZSTD_getFrameContentSize.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
     lib.ZSTD_getFrameContentSize.restype = ctypes.c_ulonglong
     lib.ZSTD_decompress.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]
@@ -65,7 +74,7 @@ def zstd_decompress(data: bytes) -> bytes:
 def zstd_compress(data: bytes, level: int = 6) -> bytes:
     if _zstd_mod is not None:
         return _zstd_mod.ZstdCompressor(level=level).compress(data)
-    lib = ctypes.CDLL("libzstd.so.1")
+    lib = _load_libzstd()
     lib.ZSTD_compressBound.argtypes = [ctypes.c_size_t]
     lib.ZSTD_compressBound.restype = ctypes.c_size_t
     lib.ZSTD_compress.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
