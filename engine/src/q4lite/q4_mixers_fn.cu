@@ -408,7 +408,7 @@ public:
         if (N <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
         else { L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, N, pj_b_, s); }
         bool small_segs = (nseg > 1);
-        for (int j = 0; j < nseg && small_segs; ++j) if (nn[j] > 4) small_segs = false;
+        for (int j = 0; j < nseg && small_segs; ++j) if (nn[j] > 8) small_segs = false;
         auto run_one_gdn = [&](int j, int k, cudaStream_t st, std::string& e) -> bool {
             const int sl = il + slots_of[j] * nl_ * T_;
             G& g = gdn_[sl];
@@ -447,7 +447,7 @@ public:
         gemv_dense(W.v, xr, N, pj_v_, c.kv_dim(), s);
         gemv_dense(W.ix_qk, xr, N, pj_ix_, as_.ix_width(), s);
         bool small_segs = (nseg > 1);
-        for (int j = 0; j < nseg && small_segs; ++j) if (nn[j] > 4) small_segs = false;
+        for (int j = 0; j < nseg && small_segs; ++j) if (nn[j] > 8) small_segs = false;
         auto run_one_attn = [&](int j, int k, cudaStream_t st, std::string& e) -> bool {
             const int sl = il + slots_of[j] * nl_ * T_;
             A& a = attn_[sl];

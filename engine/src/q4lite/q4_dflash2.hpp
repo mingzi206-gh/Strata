@@ -49,11 +49,11 @@ public:
     bool commit(int slot, int n, int pos0, std::string& err);
     // Commit multiple contiguous segments from taps_dev() into each segment's slot KV rings in one batched projection.
     bool commit_segments(const int* slots, const int* row0, const int* lens, const int* pos0, int nseg, std::string& err);
-    // Draft 7 coherent tokens starting from anchor at position pos (block covers pos..pos+7).
-    // Blocking on stream; writes num_drafts() token ids to drafts_out.
-    bool draft(int slot, int anchor, int pos, int* drafts_out, std::string& err);
+    // Draft up to n_drafts (1..7) coherent tokens starting from anchor at position pos (block covers pos..pos+7).
+    // Blocking on stream; writes n_drafts token ids to drafts_out.
+    bool draft(int slot, int anchor, int pos, int* drafts_out, std::string& err, int n_drafts = 7);
     // Batched draft for nslots (1..max_batch()) concurrent slots; writes nslots * num_drafts() ids to drafts_out.
-    bool draft_batch(const int* slots, const int* anchors, const int* pos0, int nslots, int* drafts_out, std::string& err);
+    bool draft_batch(const int* slots, const int* anchors, const int* pos0, int nslots, int* drafts_out, std::string& err, int n_drafts = 7);
 
     uint64_t bytes() const;
     std::string report() const;

@@ -280,6 +280,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
                 bool done_df = false;
                 double acc_ema = 3.5;
                 int low_streak = 0;
+                int df_tier = 0;   // 0 = full K=7 (N=8), 1 = compact K=3 (N=4) for Chinese/low-acc prose
                 int plain_left = 0;
                 while (made < limit && E.pos() + 2 <= max_ctx && (limit - made) >= 2) {
                     if (in.stop.load()) { finish = "cancel"; done_df = true; break; }
@@ -287,9 +288,9 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
                     const int max_k_room = std::min(15, std::min(max_ctx - p0 - 1, limit - made - 1));
                     int k_use = 0;
                     bool from_suffix = false;
-                    if (use_suffix && max_k_room >= 2) {
+                    if (use_suffix && max_k_room >= 4) {
                         k_use = find_suffix_draft(s.tok, max_k_room, dr);
-                        if (k_use >= 2) from_suffix = true;
+                        if (k_use >= 4) from_suffix = true;
                     }
                     if (!from_suffix && plain_left > 0) {
                         int nxt_tok = -1;
@@ -309,13 +310,14 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
                         if (is_eos(nxt_tok)) { finish = "stop"; done_df = true; break; }
                         if (in.stop.load()) { finish = "cancel"; done_df = true; break; }
                         if (made >= limit) { done_df = true; break; }
-                        if (--plain_left == 0) { acc_ema = 2.0; low_streak = 0; }
+                        if (--plain_left == 0) { df_tier = 1; acc_ema = 1.5; low_streak = 0; }
                         continue;
                     }
                     if (!from_suffix) {
-                        if (max_k_room < K) break;
-                        if (!cfg.dflash2->draft(0, s.tok.back(), p0, dr, err)) { if (!batch_df2) E.set_dflash2_taps(nullptr, 0); proto("ERR dflash2: %s", err.c_str()); return 1; }
-                        k_use = K;
+                        const int want_k = (df_tier == 0) ? K : std::min(3, K);
+                        if (max_k_room < want_k) break;
+                        if (!cfg.dflash2->draft(0, s.tok.back(), p0, dr, err, want_k)) { if (!batch_df2) E.set_dflash2_taps(nullptr, 0); proto("ERR dflash2: %s", err.c_str()); return 1; }
+                        k_use = want_k;
                     }
                     win[0] = s.tok.back();
                     for (int j = 0; j < k_use; ++j) win[1 + j] = dr[j];
@@ -382,10 +384,21 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
                     if (!cfg.dflash2->commit(0, keep, p0, err)) { if (!batch_df2) E.set_dflash2_taps(nullptr, 0); proto("ERR dflash2 commit: %s", err.c_str()); return 1; }
                     if (!from_suffix) {
                         acc_ema = 0.65 * acc_ema + 0.35 * static_cast<double>(keep - 1);
-                        if (acc_ema < 1.65) {
-                            if (++low_streak >= 2) { plain_left = 24; low_streak = 0; }
+                        if (df_tier == 0) {
+                            if (acc_ema < 1.9) {
+                                if (++low_streak >= 2) { df_tier = 1; low_streak = 0; }
+                            } else {
+                                low_streak = 0;
+                            }
                         } else {
-                            low_streak = 0;
+                            if (acc_ema >= 2.2) {
+                                df_tier = 0;
+                                low_streak = 0;
+                            } else if (acc_ema < 0.75) {
+                                if (++low_streak >= 2) { plain_left = 16; low_streak = 0; }
+                            } else {
+                                low_streak = 0;
+                            }
                         }
                     }
                     for (int j = 0; j < keep - 1; ++j) {

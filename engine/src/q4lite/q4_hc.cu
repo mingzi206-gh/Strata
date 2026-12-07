@@ -599,25 +599,32 @@ void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, co
     const float inv_hc = 1.0f / static_cast<float>(hc);
 #if defined(STRATA_USE_HIP)
     if (D % 4 == 0) {
-        if (hc == 4) {
-            switch (N) {
-                case 2: k_hc_up_mix_mn<4, 2><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return;
-                case 3: k_hc_up_mix_mn<4, 3><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return;
-                case 4: k_hc_up_mix_mn<4, 4><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return;
-                case 5: k_hc_up_mix_mn<4, 5><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return;
-                case 6: k_hc_up_mix_mn<4, 6><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return;
-                case 7: k_hc_up_mix_mn<4, 7><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return;
-                case 8: k_hc_up_mix_mn<4, 8><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return;
-                case 9: k_hc_up_mix_mn<4, 9><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return;
-                case 10: k_hc_up_mix_mn<4, 10><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return;
-                case 11: k_hc_up_mix_mn<4, 11><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return;
-                case 12: k_hc_up_mix_mn<4, 12><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return;
-                case 13: k_hc_up_mix_mn<4, 13><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return;
-                case 14: k_hc_up_mix_mn<4, 14><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return;
-                case 15: k_hc_up_mix_mn<4, 15><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return;
-                case 16: k_hc_up_mix_mn<4, 16><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return;
-                default: break;
+        if (hc == 4 && N >= 2) {
+            for (int off = 0; off < N; off += 16) {
+                const int rem = (N - off > 16) ? 16 : (N - off);
+                const float* to = t + static_cast<size_t>(off) * 256;
+                const float* ho = hn + static_cast<size_t>(off) * hc * D;
+                float* xo = x + static_cast<size_t>(off) * D;
+                switch (rem) {
+                    case 1: k_hc_up_mix_m<4><<<dim3(D / 4, 1), 256, 0, s>>>(to, q_up, e_up, ho, hc, D, inv_hc, xo); break;
+                    case 2: k_hc_up_mix_mn<4, 2><<<D / 4, 256, 0, s>>>(to, q_up, e_up, ho, hc, D, inv_hc, xo); break;
+                    case 3: k_hc_up_mix_mn<4, 3><<<D / 4, 256, 0, s>>>(to, q_up, e_up, ho, hc, D, inv_hc, xo); break;
+                    case 4: k_hc_up_mix_mn<4, 4><<<D / 4, 256, 0, s>>>(to, q_up, e_up, ho, hc, D, inv_hc, xo); break;
+                    case 5: k_hc_up_mix_mn<4, 5><<<D / 4, 256, 0, s>>>(to, q_up, e_up, ho, hc, D, inv_hc, xo); break;
+                    case 6: k_hc_up_mix_mn<4, 6><<<D / 4, 256, 0, s>>>(to, q_up, e_up, ho, hc, D, inv_hc, xo); break;
+                    case 7: k_hc_up_mix_mn<4, 7><<<D / 4, 256, 0, s>>>(to, q_up, e_up, ho, hc, D, inv_hc, xo); break;
+                    case 8: k_hc_up_mix_mn<4, 8><<<D / 4, 256, 0, s>>>(to, q_up, e_up, ho, hc, D, inv_hc, xo); break;
+                    case 9: k_hc_up_mix_mn<4, 9><<<D / 4, 256, 0, s>>>(to, q_up, e_up, ho, hc, D, inv_hc, xo); break;
+                    case 10: k_hc_up_mix_mn<4, 10><<<D / 4, 256, 0, s>>>(to, q_up, e_up, ho, hc, D, inv_hc, xo); break;
+                    case 11: k_hc_up_mix_mn<4, 11><<<D / 4, 256, 0, s>>>(to, q_up, e_up, ho, hc, D, inv_hc, xo); break;
+                    case 12: k_hc_up_mix_mn<4, 12><<<D / 4, 256, 0, s>>>(to, q_up, e_up, ho, hc, D, inv_hc, xo); break;
+                    case 13: k_hc_up_mix_mn<4, 13><<<D / 4, 256, 0, s>>>(to, q_up, e_up, ho, hc, D, inv_hc, xo); break;
+                    case 14: k_hc_up_mix_mn<4, 14><<<D / 4, 256, 0, s>>>(to, q_up, e_up, ho, hc, D, inv_hc, xo); break;
+                    case 15: k_hc_up_mix_mn<4, 15><<<D / 4, 256, 0, s>>>(to, q_up, e_up, ho, hc, D, inv_hc, xo); break;
+                    default: k_hc_up_mix_mn<4, 16><<<D / 4, 256, 0, s>>>(to, q_up, e_up, ho, hc, D, inv_hc, xo); break;
+                }
             }
+            return;
         }
         k_hc_up_mix_m<4><<<dim3(D / 4, N), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x);   // 4 positions per block: 6.4 us per call against 23.6 us for the 2-position kernel (R9700; 8 positions: 17 us, 16: 7.5 us)
         return;
