@@ -25,6 +25,37 @@
 
 **Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
 
+## AMD Radeon `gfx1100` (RDNA3 / ROCm) 深度优化版（Fork Highlights）
+
+本 Fork 基于上游 `Niko1221/Strata`（`v0.2.28`），针对 **AMD Radeon `gfx1100`（ROCm 7.2）+ `Qwen4-35B-A3B`** 进行了全栈底层 HIP 内核与投机解码重构（共 13+ commits，改动 23 个核心文件，新增 3,200+ 行 C++/HIP 代码）：
+
+### 核心特性与优化
+- **原生 INT8 DFlash2 5 层并行块草稿器**（`q4_dflash2.hpp/cu`）：无 Python 依赖直读 `RadixArk/Qwen4-35B-A3B-Dflash2`（`model.safetensors`），加载时在 GPU 原地逐行量化为 INT8（显存 `754 → 499 MiB`），融合 `k_i8_qkv_n` 与 `k_i8_swiglu_n`（激活仅读一次），配合 1 趟寄存器 Top-2 → LDS 核实现全词表 `248,320` 下 **`3.9 ms`** 极速草稿，**128/128 零损一致**。
+- **Prompt-Only Suffix/N-gram 突发草稿**（`q4_serve_batch.hpp`, `STRATA_Q4_SUFFIX_DRAFT=1`）：0 GPU 草稿开销匹配 prompt 内 5/6-gram，单次提交最多 15 token（`N=16`）验证，代码重构/编辑冲上 **`229.1 tok/s`**。
+- **三档自适应中文保护**：单路根据实时接受率在 `K=7 (N=8)`、`K=3 (N=4)` 紧凑档与 `N=1` 图解码之间无缝切换并保持 KV 环同步，混合中文串行首次破百（**`103.7 tok/s`**）。
+- **全链路 GPU Top-64 采样验证核**（`k_topk_rows_64` in `q4_engine.cu`）：将 `temperature > 0` 采样验证的 D2H 从 `8–16 MB` 压到 **`4–8 KB`**（GPU `0.15 ms`），彻底打通单路与 8 路并发采样态投机解码。
+- **并发 Batched MTP + HIP RDNA3 内核调优**（`q4_hc.cu`, `q4_mixers_fn.cu`, `q4_engine.cu`）：多槽并行 `for_rows()` 验证与回滚、`k_hc_up_mix_mn<4, 2..16>` + 16 行分块 16× `q_up` 权重复用、共享专家 `N>=16` int8 WMMA、GDN/KV/PLE 前缀快照回滚与自定义 `.strata v1.2` 混合精度重打包工具。
+
+### 云端 `gfx1100` 实测成绩（`Qwen4-35B-A3B` S4/S3/S2 混合精度 `14.47 GiB`）
+
+| 场景 | 基线 | 本 Fork 实测 | 备注 |
+| :--- | :---: | :---: | :--- |
+| 代码重构 / 局部编辑（单路） | ~85–95 tok/s | **`229.1 tok/s`** | Suffix Burst + DFlash2，`206 tok / 899 ms` |
+| CLI 贪婪基准（单路 DFlash2） | `83.75 tok/s` | **`195.25 tok/s`** | **2.33×**，`128/128 IDENTICAL` |
+| 严格 JSON / 逻辑数学（单路） | ~95 tok/s | **`175.5` / `156.7 tok/s`** | `JSON_PARSE=PASS` / 算式精确通过 |
+| Python 代码生成（单路） | ~95 tok/s | **`145.6 tok/s`** | INT8 DFlash2 |
+| 8 题中文混合单路串行（`temp=0.2`） | `92.8 tok/s` | **`103.7 tok/s`**（峰值 `152.3`） | 平均 TTFT `142.1 ms` |
+| 4 路 / 8 路并发（`bench_suite`） | `171.7` / `180.5 tok/s` | **`184.5` / `220.1 tok/s`** | Batched MTP + GPU Top-64 |
+| 8 路实时流式大屏（`temp=0.2`） | `200.0 tok/s` | **`204.4–210.6 tok/s`**（峰值 **`378.9`**） | 总显存 `24.43 / 51.52 GB` |
+
+### 快速启动（启用 DFlash2 + 8 路并发）
+```bash
+STRATA_Q4_GRAPH=1 STRATA_Q4_PF_I8=1 STRATA_Q4_PF_GDN_TC=1 \
+./strata-q4-lite --model /path/to/model.strata \
+  --mtp /path/to/mtp.strata --dflash2 /path/to/dflash2/model.safetensors \
+  --serve --parallel 8 --ple-io ram
+```
+
 ## Models
 
 We recommend **ISTA-DASLab first**, then **Unsloth** and other providers, where a compatible model fits.
