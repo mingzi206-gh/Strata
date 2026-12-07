@@ -18,6 +18,7 @@
 #include "q4_serve.hpp"
 #include "q4_tier.hpp"
 #include "q4_mtp.hpp"
+#include "q4_dflash2.hpp"
 #include "q4_batch.hpp"
 #include "q4_serve_batch.hpp"
 #include "q4_elastic.hpp"
@@ -53,7 +54,7 @@ using namespace strata::q4lite;
 
 namespace {
 struct Opts {
-    std::string model, ple, ids_csv, ids_file, jobs, out, capture_dir, mtp, prompts;
+    std::string model, ple, ids_csv, ids_file, jobs, out, capture_dir, mtp, dflash2, prompts;
     float temp = 0.0f, top_p = 1.0f; int top_k = 64; uint64_t seed = 0; bool mtp_screen = false;
     int mtp_vocab = 65536;
     std::string loop_file, loop_coda = "auto";   // the owner's Loop (--loop N --loop-file PATH [--loop-coda auto|universal|compact]); auto: compact on the Compact tier, universal otherwise
@@ -160,6 +161,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--bench-window") o.bench_win = next();
         else if (a == "--reps") o.reps = std::atoi(next());
         else if (a == "--mtp") o.mtp = next();
+        else if (a == "--dflash2") o.dflash2 = next();
         else if (a == "--spec") o.spec = std::atoi(next());
         else if (a == "--spec-eager") o.spec_eager = true;
         else if (a == "--spec-host") o.spec_host = true;   // the host-accept (sampling) cycle even for temperature 0: the test of the sampling path
@@ -462,6 +464,14 @@ int main(int argc, char** argv) {
         if (o.mtp_screen && !mtp.load_screen(f, err)) { std::fprintf(stderr, "MTP screen: %s\n", err.c_str()); return 1; }
         std::printf("%s\n", mtp.report().c_str());
     }
+    Q4Dflash2 df2;
+    const bool use_df2 = !o.dflash2.empty();
+    if (use_df2) {
+        if (!df2.load(o.dflash2, o.device, err)) { std::fprintf(stderr, "DFlash2 load: %s\n", err.c_str()); return 1; }
+        if (!df2.init(model, eo, eng.stream(), err)) { std::fprintf(stderr, "DFlash2 init: %s\n", err.c_str()); return 1; }
+        df2.set_head_rows(0);   // full vocab so Chinese (ids > 65536), English, and Code all draft at full acceptance rate
+        std::printf("%s\n", df2.report().c_str());
+    }
     if (!o.bench_win.empty()) {   // --bench-window N1,N2,..  [--reps R]: the cost of a graph verify window of N tokens (the greedy continuation of the first prompt, all accepted), in ms per window
         std::vector<int> ids = parse_ids(o.ids_csv);
         if (ids.empty() && !o.prompts.empty()) { std::ifstream pf(o.prompts); std::string line; if (std::getline(pf, line)) ids = parse_ids(line); }
@@ -545,6 +555,7 @@ int main(int argc, char** argv) {
         if (sl != std::string::npos) sc.model_base = sc.model_base.substr(sl + 1);
         for (char& ch : sc.model_base) if (ch == ' ') ch = '_';
         if (use_mtp) { sc.mtp = &mtp; sc.spec_k = std::min(3, std::max(1, o.spec)); }
+        if (use_df2) sc.dflash2 = &df2;
         sc.slots = eng.slots();
         if (sc.slots > 1) return q4_serve_batch(eng, sc);   // --parallel N: continuous batching (q4_serve_batch.hpp)
         return q4_serve(eng, sc);
@@ -599,11 +610,30 @@ int main(int argc, char** argv) {
             }
             const double dg = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
             std::printf("prompt %zu (%zu tokens): prefill %.2f s; plain decode %d tokens %.2f s (%.2f tok/s)\n", pi, ids.size(), pf, o.gen, dg, (o.gen - 1) / std::max(1e-9, dg));
-            if (plist.size() == 1 && !use_mtp) {
+            if (plist.size() == 1 && !use_mtp && !use_df2) {
                 std::printf("ids:");
                 for (int t : out) std::printf(" %d", t);
                 std::printf("\n");
                 if (eo.profile) std::printf("decode profile:\n%s", eng.profile_report(true).c_str());
+            }
+            if (use_df2) {
+                Dflash2Stats dst;
+                if (!dflash2_generate_greedy(eng, df2, ids.data(), static_cast<int>(ids.size()), o.gen, sout, dst, err)) {
+                    std::fprintf(stderr, "dflash2: %s\n", err.c_str());
+                    return 1;
+                }
+                size_t first_diff = 0;
+                while (first_diff < out.size() && first_diff < sout.size() && out[first_diff] == sout[first_diff]) ++first_diff;
+                const bool same = out == sout;
+                std::printf("  dflash2 B=%d: %ld tokens, %ld rounds (%.2f tok/round, avg_acc=%.2f), decode %.2f s (%.2f tok/s; verify %.1f ms, draft %.1f ms, commit %.1f ms) -> %s",
+                            dst.block_size, dst.emitted, dst.rounds, dst.rounds ? (dst.emitted - 1.0) / dst.rounds : 0.0,
+                            dst.rounds ? static_cast<double>(dst.accepted_sum) / dst.rounds : 0.0,
+                            dst.total_ms / 1000.0, (dst.emitted - 1) / std::max(1e-9, dst.total_ms / 1000.0),
+                            dst.rounds ? dst.verify_ms / dst.rounds : 0.0, dst.rounds ? dst.draft_ms / dst.rounds : 0.0,
+                            dst.rounds ? dst.commit_ms / dst.rounds : 0.0, same ? "IDENTICAL" : "DIFFERENT");
+                if (!same) std::printf(" (first diff at %zu: plain %d, df2 %d)", first_diff, first_diff < out.size() ? out[first_diff] : -1, first_diff < sout.size() ? sout[first_diff] : -1);
+                std::printf("\n");
+                continue;
             }
             if (!use_mtp) continue;
             SpecStats st;

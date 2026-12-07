@@ -27,7 +27,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
     using namespace serve_detail;
     const int V = cfg.vocab, max_ctx = cfg.max_ctx, S = E.slots();
     proto("INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s images=0 loop=0 batch_slots=%d%s",
-          cfg.model_base.c_str(), cfg.layers, V, cfg.chunk, cfg.tier.c_str(), cfg.vram_ranks, cfg.host_ranks, cfg.mtp ? "mtp" : "off", S, cfg.extra_info.c_str());
+          cfg.model_base.c_str(), cfg.layers, V, cfg.chunk, cfg.tier.c_str(), cfg.vram_ranks, cfg.host_ranks, cfg.dflash2 ? "dflash2" : (cfg.mtp ? "mtp" : "off"), S, cfg.extra_info.c_str());
     proto("READY %d stop", max_ctx);
 
     enum class St { Idle, Prefill, Decode };
@@ -124,6 +124,24 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         for (int i = 0; i < cut; ++i) d.pr[i] /= zc;
         d.n = cut;
     };
+    auto make_batch_dist_topk = [&](const int* ids, const float* vals, int n, const GenReq& q, BatchDist& d) {
+        const float invT = 1.0f / q.temperature, m = vals[0];
+        double z = 0.0;
+        for (int i = 0; i < n; ++i) { d.id[i] = ids[i]; d.pr[i] = std::exp(static_cast<double>((vals[i] - m) * invT)); z += d.pr[i]; }
+        int cut = n;
+        if (q.min_p > 0.0f) {
+            const double th = q.min_p * d.pr[0];
+            while (cut > 1 && d.pr[cut - 1] < th) --cut;
+        }
+        if (q.top_p < 1.0f) {
+            double acc = 0.0;
+            for (int i = 0; i < cut; ++i) { acc += d.pr[i] / z; if (acc >= q.top_p) { cut = i + 1; break; } }
+        }
+        double zc = 0.0;
+        for (int i = 0; i < cut; ++i) zc += d.pr[i];
+        for (int i = 0; i < cut; ++i) d.pr[i] /= zc;
+        d.n = cut;
+    };
     auto is_eos = [&](int t) { return std::find(cfg.eos.begin(), cfg.eos.end(), t) != cfg.eos.end(); };
     auto any_decode = [&]() { for (const Sl& s : sl) if (s.st == St::Decode) return true; return false; };
     auto any_busy = [&]() { for (const Sl& s : sl) if (s.st != St::Idle) return true; return false; };
@@ -159,8 +177,9 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
                 E.invalidate_prefix_snapshots_after(start);
             }
         }
-        if (start == 0) { E.clear_prefix_snapshots(); E.reset(); s.fed = 0; }
-        if (spec) spec->resume_at(start);
+        if (start == 0) { E.clear_prefix_snapshots(); E.reset(); s.fed = 0; if (cfg.dflash2) cfg.dflash2->reset_slot(0); }
+        if (spec && !cfg.dflash2) spec->resume_at(start);
+        if (cfg.dflash2) E.set_dflash2_taps(cfg.dflash2->taps_dev(), cfg.dflash2->taps_max_rows());
         s.tok.assign(q.ids.begin(), q.ids.end());
         if (start > 0) proto("RESUME %d", start);
         const double t0 = now_s();
@@ -181,8 +200,10 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             const int n = std::min(cfg.chunk, T0 - done);
             const bool last = done + n >= T0;
             if (!last) E.hint_next(q.ids.data() + done + n, std::min(cfg.chunk, T0 - done - n));
-            if (!E.forward(q.ids.data() + done, n, last ? 1 : 0, last ? &lg : nullptr, err)) { proto("ERR forward: %s", err.c_str()); return 1; }
-            if (spec) {
+            if (!E.forward(q.ids.data() + done, n, last ? 1 : 0, last ? &lg : nullptr, err)) { if (cfg.dflash2) E.set_dflash2_taps(nullptr, 0); proto("ERR forward: %s", err.c_str()); return 1; }
+            if (cfg.dflash2) {
+                if (!cfg.dflash2->commit(0, n, done, err)) { E.set_dflash2_taps(nullptr, 0); proto("ERR dflash2: %s", err.c_str()); return 1; }
+            } else if (spec) {
                 if (last) { last_off = done; last_n = n; }
                 else if (!spec->chunk(q.ids.data() + done, n, done, q.ids[done + n], err)) { proto("ERR mtp: %s", err.c_str()); return 1; }
             }
@@ -215,6 +236,133 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             if (is_eos(next)) { finish = "stop"; break; }
             if (in.stop.load()) { finish = "cancel"; break; }
             if (made >= limit) break;
+            if (cfg.dflash2 && made == 1) {
+                const int K = cfg.dflash2->num_drafts();
+                const bool sampled = q.temperature > 0.0f || q.has_penalty();
+                const int gpu_topk = (sampled && !q.has_penalty() && q.temperature > 0.0f) ? std::min(std::max(1, q.top_k), 64) : 0;
+                int dr[16] = {}, win[16] = {}, am_df[16] = {};
+                int top_ids[16 * 64] = {};
+                float top_vals[16 * 64] = {};
+                std::vector<float> win_lg;
+                BatchDist dist;
+                bool done_df = false;
+                double acc_ema = 3.5;
+                int low_streak = 0;
+                int plain_left = 0;
+                while (made < limit && E.pos() + K + 1 <= max_ctx && (limit - made) >= 2) {
+                    if (in.stop.load()) { finish = "cancel"; done_df = true; break; }
+                    const int p0 = E.pos();
+                    if (plain_left > 0) {
+                        int nxt_tok = -1;
+                        if (!sampled) {
+                            if (!E.forward(&s.tok.back(), 1, 1, nullptr, err, &nxt_tok)) { E.set_dflash2_taps(nullptr, 0); proto("ERR forward: %s", err.c_str()); return 1; }
+                        } else {
+                            if (!E.forward(&s.tok.back(), 1, 1, &lg, err)) { E.set_dflash2_taps(nullptr, 0); proto("ERR forward: %s", err.c_str()); return 1; }
+                            if (lg.size() < static_cast<size_t>(V) || !finite_row(lg.data(), V)) { finish = "nonfinite"; done_df = true; break; }
+                            apply_penalties(lg.data(), V, q, s.tok, cnt);
+                            nxt_tok = pick(lg.data(), V, q, rng);
+                        }
+                        s.fed = E.pos();
+                        if (!cfg.dflash2->commit(0, 1, p0, err)) { E.set_dflash2_taps(nullptr, 0); proto("ERR dflash2 commit: %s", err.c_str()); return 1; }
+                        s.tok.push_back(nxt_tok);
+                        ++made;
+                        proto("T %d", nxt_tok);
+                        if (is_eos(nxt_tok)) { finish = "stop"; done_df = true; break; }
+                        if (in.stop.load()) { finish = "cancel"; done_df = true; break; }
+                        if (made >= limit) { done_df = true; break; }
+                        if (--plain_left == 0) { acc_ema = 2.0; low_streak = 0; }
+                        continue;
+                    }
+                    if (!cfg.dflash2->draft(0, s.tok.back(), p0, dr, err)) { E.set_dflash2_taps(nullptr, 0); proto("ERR dflash2: %s", err.c_str()); return 1; }
+                    win[0] = s.tok.back();
+                    for (int j = 0; j < K; ++j) win[1 + j] = dr[j];
+                    if (gpu_topk > 0) {
+                        if (!E.forward_spec(win, K + 1, am_df, err, nullptr, gpu_topk, top_ids, top_vals)) { E.set_dflash2_taps(nullptr, 0); proto("ERR forward_spec: %s", err.c_str()); return 1; }
+                    } else {
+                        if (!E.forward_spec(win, K + 1, am_df, err, sampled ? &win_lg : nullptr)) { E.set_dflash2_taps(nullptr, 0); proto("ERR forward_spec: %s", err.c_str()); return 1; }
+                    }
+                    int keep = 1, next_tok = -1;
+                    bool bad = false;
+                    if (!sampled) {
+                        int a = 0;
+                        while (a < K && am_df[a] == dr[a] && !is_eos(dr[a])) ++a;
+                        if (a < K && am_df[a] == dr[a] && is_eos(dr[a])) { keep = a + 1; next_tok = dr[a]; }
+                        else { keep = a + 1; next_tok = am_df[a]; }
+                    } else if (gpu_topk > 0) {
+                        for (int j = 0; j < K; ++j) {
+                            const int* r_ids = top_ids + j * gpu_topk;
+                            const float* r_vals = top_vals + j * gpu_topk;
+                            if (!std::isfinite(r_vals[0]) || r_ids[0] < 0) { bad = true; break; }
+                            make_batch_dist_topk(r_ids, r_vals, gpu_topk, q, dist);
+                            const int d = dr[j];
+                            const double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
+                            if (u < dist.prob_of(d)) {
+                                if (is_eos(d)) { next_tok = d; break; }
+                                ++keep;
+                                continue;
+                            }
+                            next_tok = dist.draw(rng, d);
+                            break;
+                        }
+                        if (!bad && next_tok < 0) {
+                            const int* r_ids = top_ids + K * gpu_topk;
+                            const float* r_vals = top_vals + K * gpu_topk;
+                            if (!std::isfinite(r_vals[0]) || r_ids[0] < 0) bad = true;
+                            else { make_batch_dist_topk(r_ids, r_vals, gpu_topk, q, dist); next_tok = dist.draw(rng); }
+                        }
+                    } else {
+                        std::vector<int> hist = s.tok;
+                        for (int j = 0; j < K; ++j) {
+                            float* row = win_lg.data() + static_cast<size_t>(j) * V;
+                            if (!finite_row(row, V)) { bad = true; break; }
+                            make_batch_dist(row, q, hist, dist);
+                            const int d = dr[j];
+                            const double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
+                            if (u < dist.prob_of(d)) {
+                                if (is_eos(d)) { next_tok = d; break; }
+                                ++keep;
+                                hist.push_back(d);
+                                continue;
+                            }
+                            next_tok = dist.draw(rng, d);
+                            break;
+                        }
+                        if (!bad && next_tok < 0) {
+                            float* row = win_lg.data() + static_cast<size_t>(K) * V;
+                            if (!finite_row(row, V)) bad = true;
+                            else { make_batch_dist(row, q, hist, dist); next_tok = dist.draw(rng); }
+                        }
+                    }
+                    if (!E.spec_commit(keep, err)) { E.set_dflash2_taps(nullptr, 0); proto("ERR spec_commit: %s", err.c_str()); return 1; }
+                    s.fed = E.pos();
+                    if (bad) { finish = "nonfinite"; done_df = true; break; }
+                    if (!cfg.dflash2->commit(0, keep, p0, err)) { E.set_dflash2_taps(nullptr, 0); proto("ERR dflash2 commit: %s", err.c_str()); return 1; }
+                    acc_ema = 0.65 * acc_ema + 0.35 * static_cast<double>(keep - 1);
+                    if (acc_ema < 1.65) {
+                        if (++low_streak >= 2) { plain_left = 24; low_streak = 0; }
+                    } else {
+                        low_streak = 0;
+                    }
+                    for (int j = 0; j < keep - 1; ++j) {
+                        s.tok.push_back(dr[j]);
+                        ++made;
+                        proto("T %d", dr[j]);
+                        if (is_eos(dr[j])) { finish = "stop"; done_df = true; break; }
+                        if (made >= limit) { done_df = true; break; }
+                    }
+                    if (done_df) break;
+                    s.tok.push_back(next_tok);
+                    ++made;
+                    proto("T %d", next_tok);
+                    if (is_eos(next_tok)) { finish = "stop"; done_df = true; break; }
+                    if (in.stop.load()) { finish = "cancel"; done_df = true; break; }
+                    if (made >= limit) { done_df = true; break; }
+                }
+                if (done_df || made >= limit) break;
+                if (!E.forward(&s.tok.back(), 1, 1, &lg, err)) { E.set_dflash2_taps(nullptr, 0); proto("ERR forward: %s", err.c_str()); return 1; }
+                s.fed = E.pos();
+                continue;
+            }
             if (spec && made == 1) {
                 SpecSampling sp;
                 sp.temperature = q.temperature; sp.top_p = q.top_p; sp.min_p = q.min_p; sp.top_k = q.top_k; sp.seed = q.seed;
@@ -241,6 +389,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             if (!E.forward(&next, 1, 1, &lg, err)) { proto("ERR forward: %s", err.c_str()); return 1; }
             s.fed = E.pos();
         }
+        if (cfg.dflash2) E.set_dflash2_taps(nullptr, 0);
         const double decode_ms = (now_s() - t1) * 1000.0;
         if (std::string(finish) == "nonfinite") { s.tok.clear(); s.fed = 0; E.clear_prefix_snapshots(); E.reset(); if (spec) spec->reset(); }
         proto("STAT prefetch_hit=0 h2d_mb_per_tok=%.2f ssd_mb_per_tok=0 decode_tps=%.2f prefill_tps=%.1f", cfg.h2d_mb_per_tok, made > 1 ? (made - 1) / std::max(1e-9, decode_ms / 1000.0) : 0.0,

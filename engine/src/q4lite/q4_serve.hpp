@@ -22,6 +22,7 @@
 
 #include "q4_engine.hpp"
 #include "q4_mtp.hpp"
+#include "q4_dflash2.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -52,6 +53,7 @@ struct ServeCfg {
     int vram_ranks = 0, host_ranks = 0;
     double h2d_mb_per_tok = 0.0;                      // expert bytes the kernels read from host memory per decoded token (tier B), reported in STAT
     Q4Mtp* mtp = nullptr;                             // the MTP drafter (--mtp): speculative decoding, `spec=mtp` in INFO
+    Q4Dflash2* dflash2 = nullptr;                     // DFlash2 5-layer parallel block drafter (--dflash2)
     int spec_k = 2;                                   // drafts per round
     int slots = 1;                                    // --parallel N: batch slots (q4_serve_batch.hpp); 1 = the single-request loop below
 };

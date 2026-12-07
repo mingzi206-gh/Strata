@@ -98,7 +98,8 @@ public:
     // the first n_keep tokens (1 <= n_keep <= N): the GDN / attention mixers are rolled back to that prefix (Mixers::rollback), the PLE conv history and the PLE context
     // (the last two tokens) are restored from the snapshot taken before the window and replayed for the kept tokens, pos() = start + n_keep.  A window not followed by
     // spec_commit must not be followed by anything else.
-    bool forward_spec(const int* ids, int N, int* argmax_out, std::string& err);
+    bool forward_spec(const int* ids, int N, int* argmax_out, std::string& err, std::vector<float>* logits = nullptr,
+                      int topk = 0, int* top_ids = nullptr, float* top_vals = nullptr);
     bool spec_commit(int n_keep, std::string& err);
     // ---- graph-based speculative window (the mixers' window-graph interface, q4_mixers.hpp).  spec_launch enqueues, WITHOUT a host sync: the ids / PLE rows H2D, the verify
     // graph of size N (embed -> 40 layers -> head -> device argmax -> device accept) and the commit graph (mixer state, PLE conv history of the first `keep` rows).  The
@@ -115,6 +116,8 @@ public:
     SpecDev spec_dev() const;
     // device [rows][hc*D]: the residual streams after layer 39 of the last forward() / forward_spec() (the MTP drafter's input); valid until the next forward
     const float* streams_dev() const;
+    // DFlash2 tap capture: captures I.x [N, D] right after f_hc_read(Ly.hc_attn) at layers 20,24,28,32,36 (taps of target layers [19,23,27,31,35]) into d_taps [max_rows, 5 * D].
+    void set_dflash2_taps(float* d_taps, int max_rows);
     cudaStream_t stream() const;
 
     // test hook: named intermediates "L<il>.<tag>" of the last forward() when opt.capture: [N][width] floats

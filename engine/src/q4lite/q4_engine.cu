@@ -33,6 +33,67 @@ bool dalloc(T** p, size_t n, const char* what, std::string& err) {
     return cu_ok(cudaMalloc(reinterpret_cast<void**>(p), n * sizeof(T)), what, err);
 }
 
+// 1-pass GPU top-K (K <= 64) per logits row [N, V]: eliminates 8 MB D2H + 2M CPU comparisons for sampled speculative verification.
+__global__ void __launch_bounds__(256) k_topk_rows_64(const float* __restrict__ lg, int V, int K,
+                                                      int* __restrict__ out_ids, float* __restrict__ out_vals) {
+    __shared__ float c_val[1024];
+    __shared__ int c_idx[1024];
+    __shared__ float s_val[8];
+    __shared__ int s_idx[8];
+    __shared__ int s_bad;
+    const int row = blockIdx.x;
+    const float* lr = lg + static_cast<size_t>(row) * V;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    if (tid == 0) s_bad = 0;
+    __syncthreads();
+
+    float v0 = -1e30f, v1 = -1e30f, v2 = -1e30f, v3 = -1e30f;
+    int i0 = -1, i1 = -1, i2 = -1, i3 = -1;
+    bool bad = false;
+    for (int i = tid; i < V; i += 256) {
+        const float v = lr[i];
+        if (!isfinite(v)) { bad = true; continue; }
+        if (v > v0) { v3 = v2; i3 = i2; v2 = v1; i2 = i1; v1 = v0; i1 = i0; v0 = v; i0 = i; }
+        else if (v > v1) { v3 = v2; i3 = i2; v2 = v1; i2 = i1; v1 = v; i1 = i; }
+        else if (v > v2) { v3 = v2; i3 = i2; v2 = v; i2 = i; }
+        else if (v > v3) { v3 = v; i3 = i; }
+    }
+    if (bad) atomicOr(&s_bad, 1);
+    c_val[tid] = v0;       c_idx[tid] = i0;
+    c_val[tid + 256] = v1; c_idx[tid + 256] = i1;
+    c_val[tid + 512] = v2; c_idx[tid + 512] = i2;
+    c_val[tid + 768] = v3; c_idx[tid + 768] = i3;
+    __syncthreads();
+
+    for (int k = 0; k < K; ++k) {
+        float bv = c_val[tid];
+        int bi = tid;
+        for (int off = 256; off < 1024; off += 256) {
+            const float vv = c_val[tid + off];
+            if (vv > bv) { bv = vv; bi = tid + off; }
+        }
+#pragma unroll
+        for (int o = 16; o >= 1; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) { s_val[warp] = bv; s_idx[warp] = bi; }
+        __syncthreads();
+        if (tid == 0) {
+            float gv = s_val[0];
+            int gi = s_idx[0];
+            for (int w = 1; w < 8; ++w) {
+                if (s_val[w] > gv || (s_val[w] == gv && s_idx[w] < gi)) { gv = s_val[w]; gi = s_idx[w]; }
+            }
+            out_ids[row * K + k] = c_idx[gi];
+            out_vals[row * K + k] = (k == 0 && s_bad) ? nanf("") : gv;
+            c_val[gi] = -1e30f;
+        }
+        __syncthreads();
+    }
+}
+
 // the routed-expert math of one layer (KEXP's kernels: per-expert codes 1..8; xr is the FWHT-128 rotated input)
 struct MoeScratch {
     gpu::GroupWork gw;
@@ -135,6 +196,7 @@ struct Q4Engine::Impl {
     // forward_segments: the joint read of several prompts; segment j = n[j] consecutive tokens of slot sg_slot[j] from position sg_pos[j], starting at row sg_row0[j].  sg_lrow = the rows whose logits are wanted
     bool seg = false;
     bool seg_spec = false;
+    bool spec_eager_mode = false;
     bool spec_batch_open = false;
     std::vector<int> sg_slot, sg_row0, sg_n, sg_pos, sg_lrow;
     struct Ctx2 { int32_t v[2]; };
@@ -158,6 +220,13 @@ struct Q4Engine::Impl {
         int32_t ple_ctx[2] = {0, 0};
     };
     PrefixSnap prefix_snaps[Q4Engine::kMaxPrefixSnaps];
+    float* df2_taps = nullptr;
+    int df2_max_rows = 0;
+    int* d_topk_ids = nullptr;
+    float* d_topk_vals = nullptr;
+    int spec_topk = 0;
+    int* spec_top_ids = nullptr;
+    float* spec_top_vals = nullptr;
     int V = 0;
 };
 
@@ -275,7 +344,8 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         I.pre_rows.resize(I.ple_rows.size());
         I.hash.init(c.ngram, c.ngram_heads, c.ngram_vocab_base, c.V, c.ngram_seed, 0, c.eos_id);
     }
-    if (!dalloc(&I.d_argmax, static_cast<size_t>(opt.logits_rows), "argmax", err) || !dalloc(&I.d_keep, 8, "keep", err) || !dalloc(&I.d_p0, 8, "p0", err)) return false;
+    if (!dalloc(&I.d_argmax, static_cast<size_t>(opt.logits_rows), "argmax", err) || !dalloc(&I.d_keep, 8, "keep", err) || !dalloc(&I.d_p0, 8, "p0", err) ||
+        !dalloc(&I.d_topk_ids, 16 * 64, "topk ids", err) || !dalloc(&I.d_topk_vals, 16 * 64, "topk vals", err)) return false;
     if (!gpu::moe_init(opt.device)) { err = "moe_init failed"; return false; }
     if (!dalloc(&I.moe.ctr, 32, "moe ctr", err)) return false;
     cudaMemset(I.moe.ctr, 0, 32 * sizeof(int));
@@ -395,6 +465,8 @@ void Q4Engine::destroy() {
     if (I.d_iota) { cudaFree(I.d_iota); I.d_iota = nullptr; }
     if (I.h_embstage) { cudaFreeHost(I.h_embstage); I.h_embstage = nullptr; }
     if (I.d_argmax) { cudaFree(I.d_argmax); I.d_argmax = nullptr; }
+    if (I.d_topk_ids) { cudaFree(I.d_topk_ids); I.d_topk_ids = nullptr; }
+    if (I.d_topk_vals) { cudaFree(I.d_topk_vals); I.d_topk_vals = nullptr; }
     I.spec_open = false;
     I.spec_batch_open = false;
     if (I.ridx) { cudaFree(I.ridx); I.ridx = nullptr; }
@@ -500,7 +572,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (!no_fuse && N == 1 && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 && (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) &&
             gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N)) {
             gpu::hc_read_fused_f(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, I.hn, I.rot, I.t, I.raw, I.x, st);   // file-form S8_K, no packed copy
-        } else if (!no_fuse && hw.down.qp && hw.up.qp && (!hw.inject.p || hw.inject.qp) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N) && (N <= 4 || I.win_mode || (I.batch && (!I.seg || I.seg_spec) && opt.max_tokens >= 16))) {   // 5..16 rows in batched decode / batched spec verify
+        } else if (!no_fuse && hw.down.qp && hw.up.qp && (!hw.inject.p || hw.inject.qp) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N) && (N <= 4 || I.win_mode || I.spec_eager_mode || (I.batch && (!I.seg || I.seg_spec) && opt.max_tokens >= 16))) {   // 5..16 rows in verify window / batched decode / batched spec verify
             gpu::hc_read_fused(I.h, hw.norm, hw.down.qp, hw.down.ep, hw.up.qp, hw.up.ep, hw.inject.p ? hw.inject.qp : nullptr, hw.inject.p ? hw.inject.ep : nullptr, c.hc, D, c.hc_rank, c.eps, N, I.hn,
                                I.rot, I.t, I.raw, I.x, st);
         } else {
@@ -516,6 +588,20 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (want_xr) L::fwht128(I.x, I.xr, N, D, st);
     };
     auto f_inject = [&](cudaStream_t st) { gpu::hc_inject(I.h, I.y, I.raw, N, c.hc, D, st); };
+    auto f_df2_tap = [&](int il, cudaStream_t st) {
+        if (!I.df2_taps || N > I.df2_max_rows || I.batch || I.seg) return;
+        int tap = -1;
+        if (il == 20) tap = 0;
+        else if (il == 24) tap = 1;
+        else if (il == 28) tap = 2;
+        else if (il == 32) tap = 3;
+        else if (il == 36) tap = 4;
+        if (tap >= 0) {
+            cudaMemcpy2DAsync(I.df2_taps + static_cast<size_t>(tap) * D, static_cast<size_t>(5) * D * sizeof(float),
+                              I.x, static_cast<size_t>(D) * sizeof(float), static_cast<size_t>(D) * sizeof(float),
+                              static_cast<size_t>(N), cudaMemcpyDeviceToDevice, st);
+        }
+    };
     std::string stage_err;   // the SSD tier's failure (f_moe cannot return one)
     auto f_moe = [&](int il, cudaStream_t st, bool fuse_inject = false) {
         const MoeLayer& e = m_->layers[il].moe;
@@ -536,7 +622,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         else L::gemv2_swiglu_s8(e.sh_gate.p, e.sh_up.p, c.I_shared, D, I.xr, N, 0.0f, false, I.sh_a, c.I_shared, s2);
         L::fwht128(I.sh_a, I.shr, N, c.I_shared, s2);
         gemv_dense(e.sh_down, I.shr, N, I.sh_y, D, s2);
-        const bool fused_router = !std::getenv("STRATA_Q4_NOFUSE") && gpu::router_fused_ok(c.n_exp, D, c.top_k, N) && (N <= 4 || I.win_mode);   // 5..16 rows only in a verify window (prompt chunks and batched steps keep their path)
+        const bool fused_router = !std::getenv("STRATA_Q4_NOFUSE") && gpu::router_fused_ok(c.n_exp, D, c.top_k, N) && (N <= 4 || I.win_mode || I.spec_eager_mode);   // 5..16 rows in a verify window
         if (!fused_router) L::gemv_f32(e.sh_gate_w, 1, D, I.x, N, I.sg, s2);   // BF16 tensors are plain (unrotated x)
         if (two) cudaEventRecord(I.ev_join, s2);
         if (fused_router) {
@@ -656,6 +742,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 const Layer& Ly = m_->layers[il];
                 if (Ly.ple.present && I.ple) f_ple(il, st);
                 f_hc_read(Ly.hc_attn, true, st);
+                f_df2_tap(il, st);
                 if (Ly.is_full ? !I.mix->attn_window(il, I.x, I.xr, N, I.y, st, err) : !I.mix->gdn_window(il, I.x, I.xr, N, I.y, st, err)) return false;
                 f_inject(st);
                 f_hc_read(Ly.hc_mlp, false, st);
@@ -770,6 +857,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                     const Layer& Ly = m_->layers[l];
                     if (!(k == 0 && carry)) {
                         f_hc_read(Ly.hc_attn, true, st);
+                        f_df2_tap(l, st);
                         if (Ly.is_full) {
                             if (!attn_in_graph) break;   // the segment ends before the attention mixer
                             if (!I.mix->attn_decode(l, I.x, I.xr, I.y, st, err)) return false;
@@ -836,6 +924,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         }
         sec("ple");
         f_hc_read(Ly.hc_attn, true, s);
+        f_df2_tap(il, s);
         sec("hc_pre");
         capture(il, "attn_x", I.x, D);
         const bool okm = I.seg ? (Ly.is_full ? I.mix->attn_seg(il, I.x, I.xr, N, static_cast<int>(I.sg_slot.size()), I.sg_slot.data(), I.sg_row0.data(), I.sg_n.data(), I.sg_pos.data(), I.y, s, err)
@@ -922,6 +1011,12 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     if (n_logits > 0 && argmax_out) {
         gpu::argmax_rows_q4(I.lg, n_logits, c.V, I.d_argmax, 0, s);
         if (!cu_ok(cudaMemcpyAsync(argmax_out, I.d_argmax, n_logits * sizeof(int), cudaMemcpyDeviceToHost, s), "argmax D2H", err)) return false;
+    }
+    if (n_logits > 0 && I.spec_topk > 0 && I.spec_topk <= 64 && n_logits <= 16 && I.spec_top_ids && I.spec_top_vals) {
+        k_topk_rows_64<<<n_logits, 256, 0, s>>>(I.lg, c.V, I.spec_topk, I.d_topk_ids, I.d_topk_vals);
+        const size_t cnt = static_cast<size_t>(n_logits) * static_cast<size_t>(I.spec_topk);
+        if (!cu_ok(cudaMemcpyAsync(I.spec_top_ids, I.d_topk_ids, cnt * sizeof(int), cudaMemcpyDeviceToHost, s), "topk ids D2H", err) ||
+            !cu_ok(cudaMemcpyAsync(I.spec_top_vals, I.d_topk_vals, cnt * sizeof(float), cudaMemcpyDeviceToHost, s), "topk vals D2H", err)) return false;
     }
     if (!cu_ok(cudaStreamSynchronize(s), "forward", err)) return false;
     sec("head_sync");
@@ -1214,9 +1309,11 @@ void Q4Engine::spec_finish(int keep) {
 Q4Engine::SpecDev Q4Engine::spec_dev() const { return SpecDev{p_->d_ids, p_->d_argmax, p_->d_keep, p_->d_p0, p_->h}; }
 
 const float* Q4Engine::streams_dev() const { return p_->h; }
+void Q4Engine::set_dflash2_taps(float* d_taps, int max_rows) { p_->df2_taps = d_taps; p_->df2_max_rows = max_rows; }
 cudaStream_t Q4Engine::stream() const { return p_->s; }
 
-bool Q4Engine::forward_spec(const int* ids, int N, int* argmax_out, std::string& err) {
+bool Q4Engine::forward_spec(const int* ids, int N, int* argmax_out, std::string& err, std::vector<float>* logits,
+                            int topk, int* top_ids, float* top_vals) {
     Impl& I = *p_;
     if (N < 2 || N > 16 || N > opt.max_tokens || N > opt.logits_rows) { err = "forward_spec: N must be 2..16 and within max_tokens / logits_rows"; return false; }
     if (I.spec_open) { err = "forward_spec: the previous window was not committed"; return false; }
@@ -1229,7 +1326,16 @@ bool Q4Engine::forward_spec(const int* ids, int N, int* argmax_out, std::string&
     const size_t hist_bytes = I.ple_hist ? sizeof(float) * static_cast<size_t>(m_->cfg.hcD()) * (m_->cfg.ple_conv_k - 1) * m_->cfg.ngram : 0;
     if (hist_bytes && !cu_ok(cudaMemcpyAsync(I.ple_snap, I.ple_hist, hist_bytes, cudaMemcpyDeviceToDevice, I.s), "ple snapshot", err)) return false;
     I.mix->checkpoint();
-    if (!forward(ids, N, N, nullptr, err, argmax_out)) return false;
+    I.spec_eager_mode = true;
+    I.spec_topk = topk;
+    I.spec_top_ids = top_ids;
+    I.spec_top_vals = top_vals;
+    const bool ok = forward(ids, N, N, logits, err, argmax_out);
+    I.spec_eager_mode = false;
+    I.spec_topk = 0;
+    I.spec_top_ids = nullptr;
+    I.spec_top_vals = nullptr;
+    if (!ok) return false;
     I.spec_open = true;
     return true;
 }
