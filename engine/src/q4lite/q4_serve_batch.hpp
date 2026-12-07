@@ -45,11 +45,15 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         std::vector<float> colg;    // the logits of a BCO prompt's last token, kept for that BGEN (valid while the slot holds exactly that prompt: colg_ok)
         bool colg_ok = false;
         std::string held;           // a BGEN that arrived while the slot was still reading its BCO prompt
-        // batched MTP state per slot
+        // batched MTP / DFlash2 state per slot
         int mtp_pos = 0;
         bool mtp_has_last_r = false;
         int dr[4] = {0, 0, 0, 0};
         int dr_n = 0;
+        int df2_pos = 0;
+        double df2_acc_ema = 3.5;
+        int df2_low = 0;
+        int df2_plain_left = 0;
     };
     std::vector<Sl> sl(S);
     std::deque<int> adm;            // slots being read, oldest first
@@ -67,6 +71,9 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         return std::max(0, std::min(3, k));
     }();
     const bool batch_mtp = batch_k >= 1 && cfg.mtp && cfg.mtp->slots() >= S;
+    const bool batch_df2_env = [] { const char* e = std::getenv("STRATA_Q4_BATCH_DF2"); return e && e[0] == '1'; }();   // opt-in: on gfx1100, B>=2 Batched MTP (N=2*B<=16) beats B>=2 DFlash2 (N=8*B)
+    const bool batch_df2 = cfg.dflash2 != nullptr && S >= 2 && batch_df2_env;
+    if (batch_df2) E.set_dflash2_taps(cfg.dflash2->taps_dev(), cfg.dflash2->taps_max_rows());
     auto mtp_lim = [&](int k) -> int { return !cfg.mtp ? 0 : (k == 0 ? max_ctx : cfg.mtp->slot_max_ctx()); };
     const int HD = 8192;   // hc * D = 4 * 2048 for Qwen4-35B-A3B (guarded by batch_mtp)
     struct BatchDist {
@@ -240,6 +247,31 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
                 const int K = cfg.dflash2->num_drafts();
                 const bool sampled = q.temperature > 0.0f || q.has_penalty();
                 const int gpu_topk = (sampled && !q.has_penalty() && q.temperature > 0.0f) ? std::min(std::max(1, q.top_k), 64) : 0;
+                const bool use_suffix = [] { const char* e = std::getenv("STRATA_Q4_SUFFIX_DRAFT"); return !(e && e[0] == '0'); }();
+                auto find_suffix_draft = [&](const std::vector<int>& hist, int max_k, int* out_dr) -> int {
+                    const int n = static_cast<int>(hist.size());
+                    if (n < 10 || T0 < 10 || max_k < 4) return 0;
+                    const int scan_lo = std::max(0, T0 - 8192);
+                    const int last_tok = hist[n - 1];
+                    for (int ng = 6; ng >= 5; --ng) {
+                        if (T0 < ng + 4) continue;
+                        for (int p = T0 - 2; p >= scan_lo + ng - 1; --p) {
+                            if (hist[p] != last_tok) continue;
+                            bool ok = true;
+                            for (int j = 1; j < ng; ++j) {
+                                if (hist[p - j] != hist[n - 1 - j]) { ok = false; break; }
+                            }
+                            if (ok) {
+                                const int avail = std::min(max_k, (T0 - 1) - p);
+                                if (avail >= 4) {
+                                    for (int j = 0; j < avail; ++j) out_dr[j] = hist[p + 1 + j];
+                                    return avail;
+                                }
+                            }
+                        }
+                    }
+                    return 0;
+                };
                 int dr[16] = {}, win[16] = {}, am_df[16] = {};
                 int top_ids[16 * 64] = {};
                 float top_vals[16 * 64] = {};
@@ -249,21 +281,28 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
                 double acc_ema = 3.5;
                 int low_streak = 0;
                 int plain_left = 0;
-                while (made < limit && E.pos() + K + 1 <= max_ctx && (limit - made) >= 2) {
+                while (made < limit && E.pos() + 2 <= max_ctx && (limit - made) >= 2) {
                     if (in.stop.load()) { finish = "cancel"; done_df = true; break; }
                     const int p0 = E.pos();
-                    if (plain_left > 0) {
+                    const int max_k_room = std::min(15, std::min(max_ctx - p0 - 1, limit - made - 1));
+                    int k_use = 0;
+                    bool from_suffix = false;
+                    if (use_suffix && max_k_room >= 2) {
+                        k_use = find_suffix_draft(s.tok, max_k_room, dr);
+                        if (k_use >= 2) from_suffix = true;
+                    }
+                    if (!from_suffix && plain_left > 0) {
                         int nxt_tok = -1;
                         if (!sampled) {
-                            if (!E.forward(&s.tok.back(), 1, 1, nullptr, err, &nxt_tok)) { E.set_dflash2_taps(nullptr, 0); proto("ERR forward: %s", err.c_str()); return 1; }
+                            if (!E.forward(&s.tok.back(), 1, 1, nullptr, err, &nxt_tok)) { if (!batch_df2) E.set_dflash2_taps(nullptr, 0); proto("ERR forward: %s", err.c_str()); return 1; }
                         } else {
-                            if (!E.forward(&s.tok.back(), 1, 1, &lg, err)) { E.set_dflash2_taps(nullptr, 0); proto("ERR forward: %s", err.c_str()); return 1; }
+                            if (!E.forward(&s.tok.back(), 1, 1, &lg, err)) { if (!batch_df2) E.set_dflash2_taps(nullptr, 0); proto("ERR forward: %s", err.c_str()); return 1; }
                             if (lg.size() < static_cast<size_t>(V) || !finite_row(lg.data(), V)) { finish = "nonfinite"; done_df = true; break; }
                             apply_penalties(lg.data(), V, q, s.tok, cnt);
                             nxt_tok = pick(lg.data(), V, q, rng);
                         }
                         s.fed = E.pos();
-                        if (!cfg.dflash2->commit(0, 1, p0, err)) { E.set_dflash2_taps(nullptr, 0); proto("ERR dflash2 commit: %s", err.c_str()); return 1; }
+                        if (!cfg.dflash2->commit(0, 1, p0, err)) { if (!batch_df2) E.set_dflash2_taps(nullptr, 0); proto("ERR dflash2 commit: %s", err.c_str()); return 1; }
                         s.tok.push_back(nxt_tok);
                         ++made;
                         proto("T %d", nxt_tok);
@@ -273,23 +312,27 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
                         if (--plain_left == 0) { acc_ema = 2.0; low_streak = 0; }
                         continue;
                     }
-                    if (!cfg.dflash2->draft(0, s.tok.back(), p0, dr, err)) { E.set_dflash2_taps(nullptr, 0); proto("ERR dflash2: %s", err.c_str()); return 1; }
+                    if (!from_suffix) {
+                        if (max_k_room < K) break;
+                        if (!cfg.dflash2->draft(0, s.tok.back(), p0, dr, err)) { if (!batch_df2) E.set_dflash2_taps(nullptr, 0); proto("ERR dflash2: %s", err.c_str()); return 1; }
+                        k_use = K;
+                    }
                     win[0] = s.tok.back();
-                    for (int j = 0; j < K; ++j) win[1 + j] = dr[j];
+                    for (int j = 0; j < k_use; ++j) win[1 + j] = dr[j];
                     if (gpu_topk > 0) {
-                        if (!E.forward_spec(win, K + 1, am_df, err, nullptr, gpu_topk, top_ids, top_vals)) { E.set_dflash2_taps(nullptr, 0); proto("ERR forward_spec: %s", err.c_str()); return 1; }
+                        if (!E.forward_spec(win, k_use + 1, am_df, err, nullptr, gpu_topk, top_ids, top_vals)) { if (!batch_df2) E.set_dflash2_taps(nullptr, 0); proto("ERR forward_spec: %s", err.c_str()); return 1; }
                     } else {
-                        if (!E.forward_spec(win, K + 1, am_df, err, sampled ? &win_lg : nullptr)) { E.set_dflash2_taps(nullptr, 0); proto("ERR forward_spec: %s", err.c_str()); return 1; }
+                        if (!E.forward_spec(win, k_use + 1, am_df, err, sampled ? &win_lg : nullptr)) { if (!batch_df2) E.set_dflash2_taps(nullptr, 0); proto("ERR forward_spec: %s", err.c_str()); return 1; }
                     }
                     int keep = 1, next_tok = -1;
                     bool bad = false;
                     if (!sampled) {
                         int a = 0;
-                        while (a < K && am_df[a] == dr[a] && !is_eos(dr[a])) ++a;
-                        if (a < K && am_df[a] == dr[a] && is_eos(dr[a])) { keep = a + 1; next_tok = dr[a]; }
+                        while (a < k_use && am_df[a] == dr[a] && !is_eos(dr[a])) ++a;
+                        if (a < k_use && am_df[a] == dr[a] && is_eos(dr[a])) { keep = a + 1; next_tok = dr[a]; }
                         else { keep = a + 1; next_tok = am_df[a]; }
                     } else if (gpu_topk > 0) {
-                        for (int j = 0; j < K; ++j) {
+                        for (int j = 0; j < k_use; ++j) {
                             const int* r_ids = top_ids + j * gpu_topk;
                             const float* r_vals = top_vals + j * gpu_topk;
                             if (!std::isfinite(r_vals[0]) || r_ids[0] < 0) { bad = true; break; }
@@ -305,14 +348,14 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
                             break;
                         }
                         if (!bad && next_tok < 0) {
-                            const int* r_ids = top_ids + K * gpu_topk;
-                            const float* r_vals = top_vals + K * gpu_topk;
+                            const int* r_ids = top_ids + k_use * gpu_topk;
+                            const float* r_vals = top_vals + k_use * gpu_topk;
                             if (!std::isfinite(r_vals[0]) || r_ids[0] < 0) bad = true;
                             else { make_batch_dist_topk(r_ids, r_vals, gpu_topk, q, dist); next_tok = dist.draw(rng); }
                         }
                     } else {
                         std::vector<int> hist = s.tok;
-                        for (int j = 0; j < K; ++j) {
+                        for (int j = 0; j < k_use; ++j) {
                             float* row = win_lg.data() + static_cast<size_t>(j) * V;
                             if (!finite_row(row, V)) { bad = true; break; }
                             make_batch_dist(row, q, hist, dist);
@@ -328,20 +371,22 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
                             break;
                         }
                         if (!bad && next_tok < 0) {
-                            float* row = win_lg.data() + static_cast<size_t>(K) * V;
+                            float* row = win_lg.data() + static_cast<size_t>(k_use) * V;
                             if (!finite_row(row, V)) bad = true;
                             else { make_batch_dist(row, q, hist, dist); next_tok = dist.draw(rng); }
                         }
                     }
-                    if (!E.spec_commit(keep, err)) { E.set_dflash2_taps(nullptr, 0); proto("ERR spec_commit: %s", err.c_str()); return 1; }
+                    if (!E.spec_commit(keep, err)) { if (!batch_df2) E.set_dflash2_taps(nullptr, 0); proto("ERR spec_commit: %s", err.c_str()); return 1; }
                     s.fed = E.pos();
                     if (bad) { finish = "nonfinite"; done_df = true; break; }
-                    if (!cfg.dflash2->commit(0, keep, p0, err)) { E.set_dflash2_taps(nullptr, 0); proto("ERR dflash2 commit: %s", err.c_str()); return 1; }
-                    acc_ema = 0.65 * acc_ema + 0.35 * static_cast<double>(keep - 1);
-                    if (acc_ema < 1.65) {
-                        if (++low_streak >= 2) { plain_left = 24; low_streak = 0; }
-                    } else {
-                        low_streak = 0;
+                    if (!cfg.dflash2->commit(0, keep, p0, err)) { if (!batch_df2) E.set_dflash2_taps(nullptr, 0); proto("ERR dflash2 commit: %s", err.c_str()); return 1; }
+                    if (!from_suffix) {
+                        acc_ema = 0.65 * acc_ema + 0.35 * static_cast<double>(keep - 1);
+                        if (acc_ema < 1.65) {
+                            if (++low_streak >= 2) { plain_left = 24; low_streak = 0; }
+                        } else {
+                            low_streak = 0;
+                        }
                     }
                     for (int j = 0; j < keep - 1; ++j) {
                         s.tok.push_back(dr[j]);
@@ -389,7 +434,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             if (!E.forward(&next, 1, 1, &lg, err)) { proto("ERR forward: %s", err.c_str()); return 1; }
             s.fed = E.pos();
         }
-        if (cfg.dflash2) E.set_dflash2_taps(nullptr, 0);
+        if (cfg.dflash2 && !batch_df2) E.set_dflash2_taps(nullptr, 0);
         const double decode_ms = (now_s() - t1) * 1000.0;
         if (std::string(finish) == "nonfinite") { s.tok.clear(); s.fed = 0; E.clear_prefix_snapshots(); E.reset(); if (spec) spec->reset(); }
         proto("STAT prefetch_hit=0 h2d_mb_per_tok=%.2f ssd_mb_per_tok=0 decode_tps=%.2f prefill_tps=%.1f", cfg.h2d_mb_per_tok, made > 1 ? (made - 1) / std::max(1e-9, decode_ms / 1000.0) : 0.0,
@@ -457,11 +502,16 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             E.reset();
             s.fed = 0;
             if (batch_mtp) { cfg.mtp->reset_slot(k); s.mtp_pos = 0; }
-        } else if (batch_mtp) {
-            s.mtp_pos = start;
+            if (batch_df2) { cfg.dflash2->reset_slot(k); s.df2_pos = 0; }
+        } else {
+            if (batch_mtp) s.mtp_pos = start;
+            if (batch_df2 && s.df2_pos != start) s.df2_pos = -1;
         }
         s.mtp_has_last_r = false;
         s.dr_n = 0;
+        s.df2_acc_ema = 3.5;
+        s.df2_low = 0;
+        s.df2_plain_left = 0;
         if (k == 0 && spec) spec->reset();   // slot 0 is about to move without the drafter
         s.tok.assign(q.ids.begin(), q.ids.end());
         s.start = start;
@@ -604,6 +654,29 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             }
             jl.clear();
             if (!E.forward_segments(jk.data(), jn.data(), jw.data(), static_cast<int>(jk.size()), jids.data(), &jl, err)) { proto("ERR forward: %s", err.c_str()); return 1; }
+            if (batch_df2) {
+                std::vector<int> ds, dr0, dl, dp0;
+                int seg_r0 = 0;
+                for (size_t j = 0; j < jk.size(); ++j) {
+                    const int k = jk[j];
+                    Sl& s = sl[k];
+                    if (s.df2_pos == s.done) {
+                        ds.push_back(k);
+                        dr0.push_back(seg_r0);
+                        dl.push_back(jn[j]);
+                        dp0.push_back(s.done);
+                    }
+                    seg_r0 += jn[j];
+                }
+                if (!ds.empty()) {
+                    std::string derr;
+                    if (cfg.dflash2->commit_segments(ds.data(), dr0.data(), dl.data(), dp0.data(), static_cast<int>(ds.size()), derr)) {
+                        for (size_t j = 0; j < ds.size(); ++j) sl[ds[j]].df2_pos = dp0[j] + dl[j];
+                    } else {
+                        for (int k : ds) sl[k].df2_pos = -1;
+                    }
+                }
+            }
             if (batch_mtp) {
                 std::vector<int> ms, mr0, ml, mp0, mt;
                 int seg_r0 = 0;
@@ -671,6 +744,11 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             if (!last) E.hint_next(s.q.ids.data() + s.done + n, std::min(cfg.chunk, s.T0 - s.done - n));
             s.lg.clear();
             if (!E.forward(s.q.ids.data() + s.done, n, last ? 1 : 0, last ? &s.lg : nullptr, err)) { proto("ERR forward: %s", err.c_str()); return 1; }
+            if (batch_df2 && s.df2_pos == s.done) {
+                std::string derr;
+                if (cfg.dflash2->commit(k, n, s.done, derr)) s.df2_pos = s.done + n;
+                else s.df2_pos = -1;
+            }
             if (batch_mtp && s.done + n <= mtp_lim(k)) {
                 const int feed_n = last ? (n - 1) : n;
                 if (feed_n > 0) {
@@ -708,8 +786,65 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         if (rows.empty()) continue;
         const int B = static_cast<int>(rows.size());
         bool use_spec = false;
+        bool spec_is_df2 = false;
         std::vector<int> w_len(B, 1), w_row0(B, 0), w_pos0(B, 0), w_ids;
-        if (batch_mtp && !(need_lg && B >= 5)) {   // avoid 16*V logits D2H + CPU sort overhead on high-B sampled batches
+        bool any_penalty = false;
+        int max_top_k = 0;
+        for (int r = 0; r < B; ++r) {
+            const GenReq& rq = sl[rows[r]].q;
+            if (rq.has_penalty()) any_penalty = true;
+            if (rq.temperature > 0.0f) max_top_k = std::max(max_top_k, std::min(std::max(1, rq.top_k), 64));
+        }
+        const bool can_gpu_topk = need_lg && !any_penalty && max_top_k > 0;
+        if (batch_df2 && B >= 1 && B <= cfg.dflash2->max_batch()) {
+            const int Kdf = cfg.dflash2->num_drafts();
+            std::vector<int> df_slots, df_anchors, df_pos0, df_ridx;
+            for (int r = 0; r < B; ++r) {
+                const int k = rows[r];
+                Sl& s = sl[k];
+                const int room_ctx = max_ctx - s.fed;
+                const int room_lim = s.limit - s.made;
+                if (s.df2_pos == s.fed && s.df2_plain_left == 0 && room_lim >= 2 && room_ctx >= 2) {
+                    df_slots.push_back(k);
+                    df_anchors.push_back(s.pending);
+                    df_pos0.push_back(s.fed);
+                    df_ridx.push_back(r);
+                }
+            }
+            if (!df_slots.empty()) {
+                std::vector<int> df_out(df_slots.size() * static_cast<size_t>(Kdf), 0);
+                std::string derr;
+                if (cfg.dflash2->draft_batch(df_slots.data(), df_anchors.data(), df_pos0.data(), static_cast<int>(df_slots.size()), df_out.data(), derr)) {
+                    std::vector<int> slot_to_df(B, -1);
+                    for (size_t di = 0; di < df_ridx.size(); ++di) slot_to_df[df_ridx[di]] = static_cast<int>(di);
+                    int tot_n = 0;
+                    const int n_cap = std::min(E.opt.max_tokens, E.opt.logits_rows);
+                    for (int r = 0; r < B; ++r) {
+                        const int k = rows[r];
+                        Sl& s = sl[k];
+                        const int room_ctx = max_ctx - s.fed;
+                        const int room_lim = s.limit - s.made;
+                        int kr = 0;
+                        if (slot_to_df[r] >= 0) {
+                            kr = std::min(Kdf, std::min(room_lim - 1, room_ctx - 1));
+                            if (tot_n + 1 + kr + (B - 1 - r) > n_cap) kr = std::max(0, n_cap - tot_n - 1 - (B - 1 - r));
+                        }
+                        w_len[r] = 1 + kr;
+                        w_row0[r] = tot_n;
+                        w_pos0[r] = s.fed;
+                        w_ids.push_back(s.pending);
+                        if (kr > 0) {
+                            const int* drp = df_out.data() + static_cast<size_t>(slot_to_df[r]) * Kdf;
+                            for (int dj = 0; dj < kr; ++dj) w_ids.push_back(drp[dj]);
+                            use_spec = true;
+                            spec_is_df2 = true;
+                        }
+                        tot_n += w_len[r];
+                    }
+                }
+            }
+        }
+        if (!use_spec && batch_mtp && (!need_lg || can_gpu_topk || B < 5)) {
             int tot_n = 0;
             const int n_cap = std::min(E.opt.max_tokens, E.opt.logits_rows);
             for (int r = 0; r < B; ++r) {
@@ -737,8 +872,16 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             static double bm_ver_ms = 0, bm_com_ms = 0, bm_mtp_ms = 0;
             const double tm0 = mtp_stats ? now_s() : 0.0;
             const int tot_n = static_cast<int>(w_ids.size());
+            const int b_gpu_topk = (can_gpu_topk && tot_n <= 64) ? max_top_k : 0;
+            std::vector<int> b_top_ids;
+            std::vector<float> b_top_vals;
+            if (b_gpu_topk > 0) {
+                b_top_ids.resize(static_cast<size_t>(tot_n) * b_gpu_topk);
+                b_top_vals.resize(static_cast<size_t>(tot_n) * b_gpu_topk);
+            }
             am.assign(tot_n, -1);
-            if (!E.forward_batch_spec(rows.data(), w_len.data(), B, w_ids.data(), need_lg ? &lgall : nullptr, am.data(), err)) { proto("ERR forward: %s", err.c_str()); return 1; }
+            if (!E.forward_batch_spec(rows.data(), w_len.data(), B, w_ids.data(), (need_lg && b_gpu_topk == 0) ? &lgall : nullptr, am.data(), err,
+                                      b_gpu_topk, b_gpu_topk > 0 ? b_top_ids.data() : nullptr, b_gpu_topk > 0 ? b_top_vals.data() : nullptr)) { proto("ERR forward: %s", err.c_str()); return 1; }
             const double tm1 = mtp_stats ? now_s() : 0.0;
             if (rows.front() == 0 && spec) spec->reset();
             std::vector<int> n_keep(B, 1);
@@ -763,6 +906,29 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
                     } else {
                         keep = a + 1;
                         next_tok = am[off + a];
+                    }
+                } else if (b_gpu_topk > 0) {
+                    const int rk = std::min(b_gpu_topk, std::max(1, s.q.top_k));
+                    for (int j = 0; j < kr; ++j) {
+                        const int* r_ids = b_top_ids.data() + static_cast<size_t>(off + j) * b_gpu_topk;
+                        const float* r_vals = b_top_vals.data() + static_cast<size_t>(off + j) * b_gpu_topk;
+                        if (!std::isfinite(r_vals[0]) || r_ids[0] < 0) { bad = true; break; }
+                        make_batch_dist_topk(r_ids, r_vals, rk, s.q, dist);
+                        const int d = w_ids[off + 1 + j];
+                        const double u = std::uniform_real_distribution<double>(0.0, 1.0)(s.rng);
+                        if (u < dist.prob_of(d)) {
+                            if (is_eos(d)) { next_tok = d; break; }
+                            ++keep;
+                            continue;
+                        }
+                        next_tok = dist.draw(s.rng, d);
+                        break;
+                    }
+                    if (!bad && next_tok < 0) {
+                        const int* r_ids = b_top_ids.data() + static_cast<size_t>(off + kr) * b_gpu_topk;
+                        const float* r_vals = b_top_vals.data() + static_cast<size_t>(off + kr) * b_gpu_topk;
+                        if (!std::isfinite(r_vals[0]) || r_ids[0] < 0) bad = true;
+                        else { make_batch_dist_topk(r_ids, r_vals, rk, s.q, dist); next_tok = dist.draw(s.rng); }
                     }
                 } else {
                     std::vector<int> hist = s.tok;
@@ -799,6 +965,40 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             }
             if (!E.spec_commit_batch(n_keep.data(), err)) { proto("ERR spec_commit_batch: %s", err.c_str()); return 1; }
             const double tm2 = mtp_stats ? now_s() : 0.0;
+            if (batch_df2) {
+                std::vector<int> cs, cr0, cl, cp0;
+                for (int r = 0; r < B; ++r) {
+                    const int k = rows[r];
+                    Sl& s = sl[k];
+                    if (!ended[r] && s.df2_pos == w_pos0[r]) {
+                        cs.push_back(k);
+                        cr0.push_back(w_row0[r]);
+                        cl.push_back(n_keep[r]);
+                        cp0.push_back(w_pos0[r]);
+                    }
+                }
+                if (!cs.empty()) {
+                    std::string derr;
+                    if (cfg.dflash2->commit_segments(cs.data(), cr0.data(), cl.data(), cp0.data(), static_cast<int>(cs.size()), derr)) {
+                        for (size_t j = 0; j < cs.size(); ++j) sl[cs[j]].df2_pos = cp0[j] + cl[j];
+                    } else {
+                        for (int k : cs) sl[k].df2_pos = -1;
+                    }
+                }
+                for (int r = 0; r < B; ++r) {
+                    Sl& s = sl[rows[r]];
+                    if (spec_is_df2 && w_len[r] > 1) {
+                        s.df2_acc_ema = 0.65 * s.df2_acc_ema + 0.35 * static_cast<double>(n_keep[r] - 1);
+                        if (s.df2_acc_ema < 1.5) {
+                            if (++s.df2_low >= 2) { s.df2_plain_left = 16; s.df2_low = 0; }
+                        } else {
+                            s.df2_low = 0;
+                        }
+                    } else if (s.df2_plain_left > 0) {
+                        if (--s.df2_plain_left == 0) { s.df2_acc_ema = 2.0; s.df2_low = 0; }
+                    }
+                }
+            }
             std::vector<int> rf_slots, rf_src, rf_toks, rf_lens, rf_pos0;
             for (int r = 0; r < B; ++r) {
                 const int k = rows[r];
@@ -815,7 +1015,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
                     if (s.made >= s.limit) { end_slot(k, "length"); slot_done = true; break; }
                     s.pending = tok_out;
                 }
-                if (!slot_done && s.fed < mtp_lim(k)) {
+                if (!slot_done && batch_mtp && !spec_is_df2 && s.fed < mtp_lim(k)) {
                     rf_slots.push_back(k);
                     rf_src.push_back(w_row0[r]);
                     rf_lens.push_back(n_keep[r]);

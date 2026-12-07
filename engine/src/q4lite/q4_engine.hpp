@@ -82,7 +82,8 @@ public:
     // batched speculative verify across B distinct slots: segment j = lens[j] consecutive tokens (1..16) of slot slots[j].
     // Returns argmax_out[0..N) and/or logits [N][V] for all N = sum(lens) tokens; streams_dev() holds [N][hc*D] after layer 39.
     // Must be followed by spec_commit_batch(n_keep, err) with 1 <= n_keep[j] <= lens[j].
-    bool forward_batch_spec(const int* slots, const int* lens, int B, const int* ids, std::vector<float>* logits, int* argmax_out, std::string& err);
+    bool forward_batch_spec(const int* slots, const int* lens, int B, const int* ids, std::vector<float>* logits, int* argmax_out, std::string& err,
+                            int topk = 0, int* top_ids = nullptr, float* top_vals = nullptr);
     bool spec_commit_batch(const int* n_keep, std::string& err);
     int vocab() const { return m_ ? m_->cfg.V : 0; }
     // Runs ids[0..N) at positions pos .. pos+N-1.  Logits of the LAST n_logits of them go to `logits` [n_logits][V].

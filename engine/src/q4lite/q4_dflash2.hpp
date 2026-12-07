@@ -42,13 +42,18 @@ public:
     int taps_max_rows() const;
     int block_size() const;     // 8
     int num_drafts() const;     // 7
+    int max_batch() const;      // up to 4 concurrent slots in draft_batch
     void set_head_rows(int n);  // cap lm_head rows for drafting (default 65536, 0 = full vocab)
 
     // Commit n tap rows (from taps_dev()[0..n)) at positions pos0..pos0+n-1 into slot's KV rings.
     bool commit(int slot, int n, int pos0, std::string& err);
+    // Commit multiple contiguous segments from taps_dev() into each segment's slot KV rings in one batched projection.
+    bool commit_segments(const int* slots, const int* row0, const int* lens, const int* pos0, int nseg, std::string& err);
     // Draft 7 coherent tokens starting from anchor at position pos (block covers pos..pos+7).
     // Blocking on stream; writes num_drafts() token ids to drafts_out.
     bool draft(int slot, int anchor, int pos, int* drafts_out, std::string& err);
+    // Batched draft for nslots (1..max_batch()) concurrent slots; writes nslots * num_drafts() ids to drafts_out.
+    bool draft_batch(const int* slots, const int* anchors, const int* pos0, int nslots, int* drafts_out, std::string& err);
 
     uint64_t bytes() const;
     std::string report() const;

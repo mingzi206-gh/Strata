@@ -345,7 +345,7 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         I.hash.init(c.ngram, c.ngram_heads, c.ngram_vocab_base, c.V, c.ngram_seed, 0, c.eos_id);
     }
     if (!dalloc(&I.d_argmax, static_cast<size_t>(opt.logits_rows), "argmax", err) || !dalloc(&I.d_keep, 8, "keep", err) || !dalloc(&I.d_p0, 8, "p0", err) ||
-        !dalloc(&I.d_topk_ids, 16 * 64, "topk ids", err) || !dalloc(&I.d_topk_vals, 16 * 64, "topk vals", err)) return false;
+        !dalloc(&I.d_topk_ids, 64 * 64, "topk ids", err) || !dalloc(&I.d_topk_vals, 64 * 64, "topk vals", err)) return false;
     if (!gpu::moe_init(opt.device)) { err = "moe_init failed"; return false; }
     if (!dalloc(&I.moe.ctr, 32, "moe ctr", err)) return false;
     cudaMemset(I.moe.ctr, 0, 32 * sizeof(int));
@@ -589,7 +589,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     };
     auto f_inject = [&](cudaStream_t st) { gpu::hc_inject(I.h, I.y, I.raw, N, c.hc, D, st); };
     auto f_df2_tap = [&](int il, cudaStream_t st) {
-        if (!I.df2_taps || N > I.df2_max_rows || I.batch || I.seg) return;
+        if (!I.df2_taps || N > I.df2_max_rows || (I.batch && !I.seg)) return;
         int tap = -1;
         if (il == 20) tap = 0;
         else if (il == 24) tap = 1;
@@ -1012,7 +1012,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         gpu::argmax_rows_q4(I.lg, n_logits, c.V, I.d_argmax, 0, s);
         if (!cu_ok(cudaMemcpyAsync(argmax_out, I.d_argmax, n_logits * sizeof(int), cudaMemcpyDeviceToHost, s), "argmax D2H", err)) return false;
     }
-    if (n_logits > 0 && I.spec_topk > 0 && I.spec_topk <= 64 && n_logits <= 16 && I.spec_top_ids && I.spec_top_vals) {
+    if (n_logits > 0 && I.spec_topk > 0 && I.spec_topk <= 64 && n_logits <= 64 && I.spec_top_ids && I.spec_top_vals) {
         k_topk_rows_64<<<n_logits, 256, 0, s>>>(I.lg, c.V, I.spec_topk, I.d_topk_ids, I.d_topk_vals);
         const size_t cnt = static_cast<size_t>(n_logits) * static_cast<size_t>(I.spec_topk);
         if (!cu_ok(cudaMemcpyAsync(I.spec_top_ids, I.d_topk_ids, cnt * sizeof(int), cudaMemcpyDeviceToHost, s), "topk ids D2H", err) ||
@@ -1132,7 +1132,8 @@ bool Q4Engine::forward_segments(const int* slots, const int* lens, const int* wa
     return ok;
 }
 
-bool Q4Engine::forward_batch_spec(const int* slots, const int* lens, int B, const int* ids, std::vector<float>* logits, int* argmax_out, std::string& err) {
+bool Q4Engine::forward_batch_spec(const int* slots, const int* lens, int B, const int* ids, std::vector<float>* logits, int* argmax_out, std::string& err,
+                                  int topk, int* top_ids, float* top_vals) {
     Impl& I = *p_;
     if (I.nslots < 2) { err = "forward_batch_spec: the engine has one slot (--parallel N)"; return false; }
     if (I.loop && !I.loop_bypass) { err = "forward_batch_spec: not with the Loop"; return false; }
@@ -1196,7 +1197,13 @@ bool Q4Engine::forward_batch_spec(const int* slots, const int* lens, int B, cons
     I.batch = true;
     I.seg = true;
     I.seg_spec = true;
+    I.spec_topk = topk;
+    I.spec_top_ids = top_ids;
+    I.spec_top_vals = top_vals;
     const bool ok = forward(ids, N, N, logits, err, argmax_out);
+    I.spec_topk = 0;
+    I.spec_top_ids = nullptr;
+    I.spec_top_vals = nullptr;
     I.seg_spec = false;
     I.seg = false;
     I.batch = false;

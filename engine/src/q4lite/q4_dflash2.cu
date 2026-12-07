@@ -256,7 +256,7 @@ __global__ void __launch_bounds__(256) k_dyn_conv2(const float* __restrict__ x, 
     const float* dr = dyn + static_cast<size_t>(t) * (4 * kGroups) + (Mode == 1 ? 2 * kGroups : 0);
     const float* br = base + (Mode == 1 ? 2 * kD : 0);
     float acc = (br[c] + dr[g]) * x[i];
-    if (t > 0) acc += (br[kD + c] + dr[kGroups + g]) * x[i - kD];
+    if ((t % kBlock) > 0) acc += (br[kD + c] + dr[kGroups + g]) * x[i - kD];
     if constexpr (Mode == 0) out[i] = acc;
     else out[i] += acc;
 }
@@ -416,16 +416,44 @@ __global__ void __launch_bounds__(256) k_topk16_rows(const float* __restrict__ l
     }
 }
 
+// Compact + RMSNorm proposal rows 1..kBlock-1 of each slot block [nslots, kBlock, kD] -> [nslots * kDrafts, kD].
+__global__ void __launch_bounds__(256) k_rms_draft_rows(const float* __restrict__ x, const float* __restrict__ w,
+                                                        int dim, float eps, float* __restrict__ out) {
+    __shared__ float sh[8];
+    const int out_row = blockIdx.x;
+    const int sl = out_row / kDrafts;
+    const int pos = out_row % kDrafts;
+    const int src_row = sl * kBlock + 1 + pos;
+    const float* xr = x + static_cast<size_t>(src_row) * dim;
+    float acc = 0.0f;
+    for (int i = threadIdx.x; i < dim; i += 256) acc += xr[i] * xr[i];
+#pragma unroll
+    for (int o = 16; o >= 1; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = acc;
+    __syncthreads();
+    float tot = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) tot += sh[i];
+    const float inv = rsqrtf(tot / static_cast<float>(dim) + eps);
+    float* o = out + static_cast<size_t>(out_row) * dim;
+    for (int i = threadIdx.x; i < dim; i += 256) o[i] = xr[i] * inv * w[i];
+}
+
 // Rank-256 bilinear candidate path selector (greedy path through top-16 candidates for positions 0..D1-1).
-// Grid: 1, block 256 (8 warps, each warp handles 2 candidates per position).
+// Grid: nslots, block 256 (8 warps, each warp handles 2 candidates per position).
 __global__ void __launch_bounds__(256) k_candidate_path(const int* __restrict__ top_ids, const float* __restrict__ top_vals,
                                                         const float* __restrict__ h, const uint16_t* __restrict__ pred,
-                                                        const uint16_t* __restrict__ succ, int anchor, int D1,
-                                                        int* __restrict__ out_ids) {
+                                                        const uint16_t* __restrict__ succ, const int* __restrict__ anchors,
+                                                        int D1, int* __restrict__ out_ids) {
     __shared__ float score[kTopK];
     __shared__ int prev_s;
+    const int sl = blockIdx.x;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    if (tid == 0) prev_s = anchor;
+    top_ids += static_cast<size_t>(sl) * D1 * kTopK;
+    top_vals += static_cast<size_t>(sl) * D1 * kTopK;
+    h += static_cast<size_t>(sl) * D1 * kRank;
+    out_ids += static_cast<size_t>(sl) * D1;
+    if (tid == 0) prev_s = anchors[sl];
     __syncthreads();
 
     for (int p = 0; p < D1; ++p) {
@@ -485,6 +513,7 @@ struct Q4Dflash2::Impl {
     const GpuModel* tgt = nullptr;
     cudaStream_t s = nullptr;
     int nslots = 1;
+    int max_batch = 1;
     int max_taps = 256;
     int head_rows = 65536;
     double load_s = 0.0;
@@ -640,10 +669,14 @@ bool Q4Dflash2::init(const GpuModel& target, const EngineOptions& eo, cudaStream
     I.tgt = &target;
     I.s = stream;
     I.nslots = std::max(1, eo.slots);
+    I.max_batch = std::min(I.nslots, 4);
     I.max_taps = std::max(eo.max_tokens, 64);
 
     auto al = [](size_t x) { return (x + 255) & ~size_t(255); };
     const size_t MT = static_cast<size_t>(I.max_taps);
+    const size_t MB = static_cast<size_t>(I.max_batch);
+    const size_t RB = MB * kBlock;
+    const size_t RD = MB * kDrafts;
     const size_t KV = static_cast<size_t>(kNKV * kHD);
     const size_t V = static_cast<size_t>(target.cfg.V);
     I.ring_bytes_one = al(static_cast<size_t>(kCap) * KV * sizeof(uint16_t));
@@ -652,18 +685,18 @@ bool Q4Dflash2::init(const GpuModel& target, const EngineOptions& eo, cudaStream
     total += al(MT * kNTaps * kD * 4);   // taps
     total += al(MT * kD * 4) * 2;        // ctx, ctx_n
     total += al(MT * KV * 4) * 2;        // ck, cv
-    total += al(kBlock * kD * 4) * 4;    // x, xn, xc, tmp
-    total += al(kBlock * 4 * kGroups * 4); // dyn
-    total += al(kBlock * kNH * kHD * 4) * 3; // q, qo, ao
-    total += al(kBlock * KV * 4) * 2;    // bk, bv
-    total += al(kBlock * kFF * 4) * 3;   // g, u, act
-    total += al(kDrafts * kRank * 4);    // sel_out
-    total += al(kDrafts * kD * 4);       // xlast
-    total += al(kDrafts * V * 4);        // lg
+    total += al(RB * kD * 4) * 4;        // x, xn, xc, tmp
+    total += al(RB * 4 * kGroups * 4);   // dyn
+    total += al(RB * kNH * kHD * 4) * 3; // q, qo, ao
+    total += al(RB * KV * 4) * 2;        // bk, bv
+    total += al(RB * kFF * 4) * 3;       // g, u, act
+    total += al(RD * kRank * 4);         // sel_out
+    total += al(RD * kD * 4);            // xlast
+    total += al(RD * V * 4);             // lg
     total += al(kD * 4);                 // mask_emb
-    total += al(kBlock * 4);             // d_tok
-    total += al(kDrafts * kTopK * 4) * 2; // d_top_ids, d_top_vals
-    total += al(kDrafts * 4);            // d_out_ids
+    total += al(RB * 4);                 // d_tok
+    total += al(RD * kTopK * 4) * 2;     // d_top_ids, d_top_vals
+    total += al(RD * 4);                 // d_out_ids
     total += static_cast<size_t>(I.nslots) * kLayers * 2 * I.ring_bytes_one;
 
     if (!cu_ok(cudaMalloc(&I.arena, total), "dflash2 cudaMalloc arena", err)) return false;
@@ -676,27 +709,27 @@ bool Q4Dflash2::init(const GpuModel& target, const EngineOptions& eo, cudaStream
     I.ctx_n = static_cast<float*>(take(MT * kD * 4));
     I.ck = static_cast<float*>(take(MT * KV * 4));
     I.cv = static_cast<float*>(take(MT * KV * 4));
-    I.x = static_cast<float*>(take(kBlock * kD * 4));
-    I.xn = static_cast<float*>(take(kBlock * kD * 4));
-    I.xc = static_cast<float*>(take(kBlock * kD * 4));
-    I.tmp = static_cast<float*>(take(kBlock * kD * 4));
-    I.dyn = static_cast<float*>(take(kBlock * 4 * kGroups * 4));
-    I.q = static_cast<float*>(take(kBlock * kNH * kHD * 4));
-    I.qo = static_cast<float*>(take(kBlock * kNH * kHD * 4));
-    I.ao = static_cast<float*>(take(kBlock * kNH * kHD * 4));
-    I.bk = static_cast<float*>(take(kBlock * KV * 4));
-    I.bv = static_cast<float*>(take(kBlock * KV * 4));
-    I.g = static_cast<float*>(take(kBlock * kFF * 4));
-    I.u = static_cast<float*>(take(kBlock * kFF * 4));
-    I.act = static_cast<float*>(take(kBlock * kFF * 4));
-    I.sel_out = static_cast<float*>(take(kDrafts * kRank * 4));
-    I.xlast = static_cast<float*>(take(kDrafts * kD * 4));
-    I.lg = static_cast<float*>(take(kDrafts * V * 4));
+    I.x = static_cast<float*>(take(RB * kD * 4));
+    I.xn = static_cast<float*>(take(RB * kD * 4));
+    I.xc = static_cast<float*>(take(RB * kD * 4));
+    I.tmp = static_cast<float*>(take(RB * kD * 4));
+    I.dyn = static_cast<float*>(take(RB * 4 * kGroups * 4));
+    I.q = static_cast<float*>(take(RB * kNH * kHD * 4));
+    I.qo = static_cast<float*>(take(RB * kNH * kHD * 4));
+    I.ao = static_cast<float*>(take(RB * kNH * kHD * 4));
+    I.bk = static_cast<float*>(take(RB * KV * 4));
+    I.bv = static_cast<float*>(take(RB * KV * 4));
+    I.g = static_cast<float*>(take(RB * kFF * 4));
+    I.u = static_cast<float*>(take(RB * kFF * 4));
+    I.act = static_cast<float*>(take(RB * kFF * 4));
+    I.sel_out = static_cast<float*>(take(RD * kRank * 4));
+    I.xlast = static_cast<float*>(take(RD * kD * 4));
+    I.lg = static_cast<float*>(take(RD * V * 4));
     I.mask_emb = static_cast<float*>(take(kD * 4));
-    I.d_tok = static_cast<int*>(take(kBlock * 4));
-    I.d_top_ids = static_cast<int*>(take(kDrafts * kTopK * 4));
-    I.d_top_vals = static_cast<float*>(take(kDrafts * kTopK * 4));
-    I.d_out_ids = static_cast<int*>(take(kDrafts * 4));
+    I.d_tok = static_cast<int*>(take(RB * 4));
+    I.d_top_ids = static_cast<int*>(take(RD * kTopK * 4));
+    I.d_top_vals = static_cast<float*>(take(RD * kTopK * 4));
+    I.d_out_ids = static_cast<int*>(take(RD * 4));
 
     I.ring_k.resize(static_cast<size_t>(I.nslots) * kLayers);
     I.ring_v.resize(static_cast<size_t>(I.nslots) * kLayers);
@@ -743,29 +776,52 @@ float* Q4Dflash2::taps_dev() const { return p_ ? p_->taps : nullptr; }
 int Q4Dflash2::taps_max_rows() const { return p_ ? p_->max_taps : 0; }
 int Q4Dflash2::block_size() const { return kBlock; }
 int Q4Dflash2::num_drafts() const { return kDrafts; }
+int Q4Dflash2::max_batch() const { return p_ ? p_->max_batch : 1; }
 void Q4Dflash2::set_head_rows(int n) { if (p_) p_->head_rows = n; }
 
 bool Q4Dflash2::commit(int slot, int n, int pos0, std::string& err) {
+    const int r0 = 0;
+    return commit_segments(&slot, &r0, &n, &pos0, 1, err);
+}
+
+bool Q4Dflash2::commit_segments(const int* slots, const int* row0, const int* lens, const int* pos0, int nseg, std::string& err) {
     Impl& I = *p_;
-    if (!I.arena || slot < 0 || slot >= I.nslots) { err = "dflash2 commit: bad slot"; return false; }
-    if (n <= 0) return true;
-    if (n > I.max_taps) { err = "dflash2 commit: n > max_taps"; return false; }
-    cudaStream_t s = I.s;
-    bf16_gemv(I.fc, kD, kNTaps * kD, I.taps, n, I.ctx, s);
-    k_rms_rows<<<n, 256, 0, s>>>(I.ctx, I.hidden_norm, kD, kEps, I.ctx_n);
-    for (int l = 0; l < kLayers; ++l) {
-        bf16_gemv(I.L[l].k, kNKV * kHD, kD, I.ctx_n, n, I.ck, s);
-        bf16_gemv(I.L[l].v, kNKV * kHD, kD, I.ctx_n, n, I.cv, s);
-        k_qk_norm_rope_store<<<dim3(n, kNKV), 64, 0, s>>>(
-            nullptr, I.ck, I.cv, nullptr, I.L[l].k_norm, pos0, 0, kNKV, nullptr,
-            I.ring_k[slot * kLayers + l], I.ring_v[slot * kLayers + l]);
+    if (!I.arena || nseg <= 0) return true;
+    int T = 0;
+    for (int i = 0; i < nseg; ++i) {
+        if (slots[i] < 0 || slots[i] >= I.nslots) { err = "dflash2 commit_segments: bad slot"; return false; }
+        if (lens[i] < 0 || row0[i] < 0 || row0[i] + lens[i] > I.max_taps) { err = "dflash2 commit_segments: row out of range"; return false; }
+        T = std::max(T, row0[i] + lens[i]);
     }
-    return cu_ok(cudaGetLastError(), "dflash2 commit", err);
+    if (T <= 0) return true;
+    cudaStream_t s = I.s;
+    const size_t KV = static_cast<size_t>(kNKV * kHD);
+    bf16_gemv(I.fc, kD, kNTaps * kD, I.taps, T, I.ctx, s);
+    k_rms_rows<<<T, 256, 0, s>>>(I.ctx, I.hidden_norm, kD, kEps, I.ctx_n);
+    for (int l = 0; l < kLayers; ++l) {
+        bf16_gemv(I.L[l].k, kNKV * kHD, kD, I.ctx_n, T, I.ck, s);
+        bf16_gemv(I.L[l].v, kNKV * kHD, kD, I.ctx_n, T, I.cv, s);
+        for (int i = 0; i < nseg; ++i) {
+            if (lens[i] <= 0) continue;
+            const size_t off = static_cast<size_t>(row0[i]) * KV;
+            k_qk_norm_rope_store<<<dim3(lens[i], kNKV), 64, 0, s>>>(
+                nullptr, I.ck + off, I.cv + off, nullptr, I.L[l].k_norm, pos0[i], 0, kNKV, nullptr,
+                I.ring_k[slots[i] * kLayers + l], I.ring_v[slots[i] * kLayers + l]);
+        }
+    }
+    return cu_ok(cudaGetLastError(), "dflash2 commit_segments", err);
 }
 
 bool Q4Dflash2::draft(int slot, int anchor, int pos, int* drafts_out, std::string& err) {
+    return draft_batch(&slot, &anchor, &pos, 1, drafts_out, err);
+}
+
+bool Q4Dflash2::draft_batch(const int* slots, const int* anchors, const int* pos0, int nslots, int* drafts_out, std::string& err) {
     Impl& I = *p_;
-    if (!I.arena || slot < 0 || slot >= I.nslots) { err = "dflash2 draft: bad slot"; return false; }
+    if (!I.arena || nslots < 1 || nslots > I.max_batch) { err = "dflash2 draft_batch: bad nslots"; return false; }
+    for (int i = 0; i < nslots; ++i) {
+        if (slots[i] < 0 || slots[i] >= I.nslots) { err = "dflash2 draft_batch: bad slot"; return false; }
+    }
     cudaStream_t s = I.s;
     if (!I.mask_ready) {
         int mid = kMaskId;
@@ -774,58 +830,69 @@ bool Q4Dflash2::draft(int slot, int anchor, int pos, int* drafts_out, std::strin
         L::fwht128(I.tmp, I.mask_emb, 1, kD, s);
         I.mask_ready = true;
     }
-    if (!cu_ok(cudaMemcpyAsync(I.d_tok, &anchor, sizeof(int), cudaMemcpyHostToDevice, s), "dflash2 anchor id", err)) return false;
-    L::embed_s8k(I.tgt->embed.p, kD, I.d_tok, 1, I.tmp, s);
-    L::fwht128(I.tmp, I.x, 1, kD, s);
-    for (int t = 1; t < kBlock; ++t) {
-        cudaMemcpyAsync(I.x + static_cast<size_t>(t) * kD, I.mask_emb, kD * sizeof(float), cudaMemcpyDeviceToDevice, s);
+    if (!cu_ok(cudaMemcpyAsync(I.d_tok, anchors, static_cast<size_t>(nslots) * sizeof(int), cudaMemcpyHostToDevice, s), "dflash2 anchor ids", err)) return false;
+    L::embed_s8k(I.tgt->embed.p, kD, I.d_tok, nslots, I.tmp, s);
+    L::fwht128(I.tmp, I.xn, nslots, kD, s);
+    for (int i = 0; i < nslots; ++i) {
+        float* xb = I.x + static_cast<size_t>(i) * kBlock * kD;
+        cudaMemcpyAsync(xb, I.xn + static_cast<size_t>(i) * kD, kD * sizeof(float), cudaMemcpyDeviceToDevice, s);
+        for (int t = 1; t < kBlock; ++t) {
+            cudaMemcpyAsync(xb + static_cast<size_t>(t) * kD, I.mask_emb, kD * sizeof(float), cudaMemcpyDeviceToDevice, s);
+        }
     }
 
-    const int conv_blocks = (kBlock * kD + 255) / 256;
-    const int swi_blocks = (kBlock * kFF + 255) / 256;
+    const int RB = nslots * kBlock;
+    const int RD = nslots * kDrafts;
+    const int conv_blocks = (RB * kD + 255) / 256;
+    const int swi_blocks = (RB * kFF + 255) / 256;
+    const size_t AQ = static_cast<size_t>(kNH * kHD);
+    const size_t KV = static_cast<size_t>(kNKV * kHD);
     for (int l = 0; l < kLayers; ++l) {
         const auto& Lw = I.L[l];
-        uint16_t* rk = I.ring_k[slot * kLayers + l];
-        uint16_t* rv = I.ring_v[slot * kLayers + l];
-
         // Attention block wrapped by 2-tap group-16 dynamic conv
-        k_rms_rows<<<kBlock, 256, 0, s>>>(I.x, Lw.attn_norm, kD, kEps, I.xn);
-        bf16_gemv(Lw.conv_a, 4 * kGroups, kD, I.xn, kBlock, I.dyn, s);
-        k_dyn_conv2<0><<<conv_blocks, 256, 0, s>>>(I.xn, I.dyn, Lw.base_a, I.xc, kBlock);
-        bf16_gemv(Lw.q, kNH * kHD, kD, I.xc, kBlock, I.q, s);
-        bf16_gemv(Lw.k, kNKV * kHD, kD, I.xc, kBlock, I.bk, s);
-        bf16_gemv(Lw.v, kNKV * kHD, kD, I.xc, kBlock, I.bv, s);
-        k_qk_norm_rope_store<<<dim3(kBlock, kNH + kNKV), 64, 0, s>>>(
-            I.q, I.bk, I.bv, Lw.q_norm, Lw.k_norm, pos, kNH, kNKV, I.qo, rk, rv);
-        k_gqa_window_attn<<<dim3(kNH, kBlock), 128, 0, s>>>(I.qo, rk, rv, pos, kBlock, I.ao);
-        bf16_gemv(Lw.o, kD, kNH * kHD, I.ao, kBlock, I.tmp, s);
-        k_dyn_conv2<1><<<conv_blocks, 256, 0, s>>>(I.tmp, I.dyn, Lw.base_a, I.x, kBlock);
+        k_rms_rows<<<RB, 256, 0, s>>>(I.x, Lw.attn_norm, kD, kEps, I.xn);
+        bf16_gemv(Lw.conv_a, 4 * kGroups, kD, I.xn, RB, I.dyn, s);
+        k_dyn_conv2<0><<<conv_blocks, 256, 0, s>>>(I.xn, I.dyn, Lw.base_a, I.xc, RB);
+        bf16_gemv(Lw.q, kNH * kHD, kD, I.xc, RB, I.q, s);
+        bf16_gemv(Lw.k, kNKV * kHD, kD, I.xc, RB, I.bk, s);
+        bf16_gemv(Lw.v, kNKV * kHD, kD, I.xc, RB, I.bv, s);
+        for (int i = 0; i < nslots; ++i) {
+            uint16_t* rk = I.ring_k[slots[i] * kLayers + l];
+            uint16_t* rv = I.ring_v[slots[i] * kLayers + l];
+            const size_t qoff = static_cast<size_t>(i) * kBlock * AQ;
+            const size_t kvoff = static_cast<size_t>(i) * kBlock * KV;
+            k_qk_norm_rope_store<<<dim3(kBlock, kNH + kNKV), 64, 0, s>>>(
+                I.q + qoff, I.bk + kvoff, I.bv + kvoff, Lw.q_norm, Lw.k_norm, pos0[i], kNH, kNKV, I.qo + qoff, rk, rv);
+            k_gqa_window_attn<<<dim3(kNH, kBlock), 128, 0, s>>>(I.qo + qoff, rk, rv, pos0[i], kBlock, I.ao + qoff);
+        }
+        bf16_gemv(Lw.o, kD, kNH * kHD, I.ao, RB, I.tmp, s);
+        k_dyn_conv2<1><<<conv_blocks, 256, 0, s>>>(I.tmp, I.dyn, Lw.base_a, I.x, RB);
 
         // MLP block wrapped by 2-tap group-16 dynamic conv
-        k_rms_rows<<<kBlock, 256, 0, s>>>(I.x, Lw.post_norm, kD, kEps, I.xn);
-        bf16_gemv(Lw.conv_f, 4 * kGroups, kD, I.xn, kBlock, I.dyn, s);
-        k_dyn_conv2<0><<<conv_blocks, 256, 0, s>>>(I.xn, I.dyn, Lw.base_f, I.xc, kBlock);
-        bf16_gemv(Lw.gate, kFF, kD, I.xc, kBlock, I.g, s);
-        bf16_gemv(Lw.up, kFF, kD, I.xc, kBlock, I.u, s);
-        k_swiglu<<<swi_blocks, 256, 0, s>>>(I.g, I.u, kBlock * kFF, I.act);
-        bf16_gemv(Lw.down, kD, kFF, I.act, kBlock, I.tmp, s);
-        k_dyn_conv2<1><<<conv_blocks, 256, 0, s>>>(I.tmp, I.dyn, Lw.base_f, I.x, kBlock);
+        k_rms_rows<<<RB, 256, 0, s>>>(I.x, Lw.post_norm, kD, kEps, I.xn);
+        bf16_gemv(Lw.conv_f, 4 * kGroups, kD, I.xn, RB, I.dyn, s);
+        k_dyn_conv2<0><<<conv_blocks, 256, 0, s>>>(I.xn, I.dyn, Lw.base_f, I.xc, RB);
+        bf16_gemv(Lw.gate, kFF, kD, I.xc, RB, I.g, s);
+        bf16_gemv(Lw.up, kFF, kD, I.xc, RB, I.u, s);
+        k_swiglu<<<swi_blocks, 256, 0, s>>>(I.g, I.u, RB * kFF, I.act);
+        bf16_gemv(Lw.down, kD, kFF, I.act, RB, I.tmp, s);
+        k_dyn_conv2<1><<<conv_blocks, 256, 0, s>>>(I.tmp, I.dyn, Lw.base_f, I.x, RB);
     }
 
-    // Final RMSNorm on proposal rows 1..7, target lm_head, top-16, bilinear candidate path
-    k_rms_rows<<<kDrafts, 256, 0, s>>>(I.x + kD, I.norm, kD, kEps, I.xn);
-    L::fwht128(I.xn, I.xlast, kDrafts, kD, s);
+    // Final RMSNorm on proposal rows 1..7 of each slot, target lm_head, top-16, bilinear candidate path
+    k_rms_draft_rows<<<RD, 256, 0, s>>>(I.x, I.norm, kD, kEps, I.xn);
+    L::fwht128(I.xn, I.xlast, RD, kD, s);
     const int V = I.tgt->cfg.V;
     const int V_score = (I.head_rows > 0 && I.head_rows < V && I.tgt->head.qp && I.tgt->head.ep) ? I.head_rows : V;
     if (I.tgt->head.qp && I.tgt->head.ep) {
-        gpu::gemv_s8_split(I.tgt->head.qp, I.tgt->head.ep, V_score, I.tgt->head.cols, I.xlast, kDrafts, I.lg, V_score, s);
+        gpu::gemv_s8_split(I.tgt->head.qp, I.tgt->head.ep, V_score, I.tgt->head.cols, I.xlast, RD, I.lg, V_score, s);
     } else {
-        gemv_dense(I.tgt->head, I.xlast, kDrafts, I.lg, V, s);
+        gemv_dense(I.tgt->head, I.xlast, RD, I.lg, V, s);
     }
-    k_topk16_rows<<<kDrafts, 256, 0, s>>>(I.lg, V_score, I.d_top_ids, I.d_top_vals);
-    bf16_gemv(I.sel_h, kRank, kD, I.xn, kDrafts, I.sel_out, s);
-    k_candidate_path<<<1, 256, 0, s>>>(I.d_top_ids, I.d_top_vals, I.sel_out, I.pred, I.succ, anchor, kDrafts, I.d_out_ids);
-    if (!cu_ok(cudaMemcpyAsync(drafts_out, I.d_out_ids, kDrafts * sizeof(int), cudaMemcpyDeviceToHost, s), "dflash2 drafts D2H", err)) return false;
+    k_topk16_rows<<<RD, 256, 0, s>>>(I.lg, V_score, I.d_top_ids, I.d_top_vals);
+    bf16_gemv(I.sel_h, kRank, kD, I.xn, RD, I.sel_out, s);
+    k_candidate_path<<<nslots, 256, 0, s>>>(I.d_top_ids, I.d_top_vals, I.sel_out, I.pred, I.succ, I.d_tok, kDrafts, I.d_out_ids);
+    if (!cu_ok(cudaMemcpyAsync(drafts_out, I.d_out_ids, static_cast<size_t>(RD) * sizeof(int), cudaMemcpyDeviceToHost, s), "dflash2 drafts D2H", err)) return false;
     return cu_ok(cudaStreamSynchronize(s), "dflash2 draft sync", err);
 }
 
