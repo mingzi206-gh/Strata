@@ -1116,12 +1116,12 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
             if (!emit(nxt)) { end = DecodeEnd::Stopped; return true; }
             if (made >= limit) break;
             if (suffix_cool > 0) --suffix_cool;
-            // Pure ASCII / English / code tokens in Qwen4 BPE sit predominantly below 16384 (0 CJK below 95726).
-            // Require 16 consecutive < 16384 tokens so inline English terms ("KV Cache", "Transformer") or Markdown
-            // headings inside Chinese prose do not prematurely abort bypass, while real code blocks resume MTP within ~2 lines.
-            if (nxt >= 0 && nxt < std::min(vocab_cap, 16384)) {
-                if (++ascii_streak >= 16) plain_left = 1;
-            } else {
+            // Qwen4 vocab has 0 CJK below 95726; all tokens < vocab_cap (65536) are MTP-draftable non-CJK (ASCII/code/punct),
+            // while rare English/Python identifiers in [65536, 95725] should not reset the streak. Only CJK (>= 95726) resets it.
+            // Exiting after 8 consecutive draftable tokens lets code blocks snap back to ~50+ tok/s MTP immediately after Chinese comments/prose.
+            if (nxt >= 0 && nxt < vocab_cap) {
+                if (++ascii_streak >= 8) plain_left = 1;
+            } else if (nxt >= 95726) {
                 ascii_streak = 0;
             }
             if (--plain_left == 0) {
@@ -1236,7 +1236,7 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                 if (just_probed) {
                     just_probed = false;
                     if (keep == 1) {
-                        plain_budget = std::min(96, plain_budget * 2);
+                        plain_budget = std::min(64, plain_budget * 2);
                         plain_left = plain_budget;
                         low_streak = 0;
                         oov_streak = 0;
@@ -1247,10 +1247,16 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                         acc_ema = 1.4;
                         low_streak = 0;
                         oov_streak = 0;
-                    } else {
-                        // Marginal probe (keep == 2): stay in MTP for one more round on probation without inflating acc_ema.
+                    } else if (next_tok >= 95726) {
+                        // Marginal probe landing back on CJK: keep on 1-round probation.
                         acc_ema = std::min(acc_ema, 0.70);
                         low_streak = 3;
+                        oov_streak = 1;
+                    } else {
+                        // Marginal probe on non-CJK code right after KV gap: give MTP a few rounds to warm up.
+                        plain_budget = 24;
+                        acc_ema = std::max(acc_ema, 0.95);
+                        low_streak = 1;
                         oov_streak = 0;
                     }
                 } else {
@@ -1258,7 +1264,7 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                     else oov_streak = 0;
                     if (acc_ema < 0.72) ++low_streak;
                     else low_streak = 0;
-                    if (oov_streak >= 2 || low_streak >= 4) {
+                    if (oov_streak >= 3 || low_streak >= 4) {
                         plain_left = plain_budget;
                         low_streak = 0;
                         oov_streak = 0;
