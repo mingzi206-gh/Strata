@@ -52,6 +52,10 @@ __global__ void pack_report_kernel(const int* keep, const int* am, const int* dr
     if (i == 0) report[0] = *keep;
     if (i < 4) report[1 + i] = am[i];
     if (i < 3) report[5 + i] = dr[i];
+    if (i == 8 && am != keep) {
+        const int k = *keep;
+        report[8] = (k >= 1 && k <= 16) ? am[k - 1] : 0;
+    }
 }
 }  // namespace
 

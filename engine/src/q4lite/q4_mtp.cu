@@ -68,19 +68,114 @@ __global__ void swiglu_kernel(const float* __restrict__ g, const float* __restri
     if (i < n) { const float a = g[i]; out[i] = a / (1.0f + expf(-a)) * u[i]; }
 }
 
+// Coalesced multi-token BF16 GEMV for MTP trunk: out[t][r] = sum_k bf16(W[r][k]) * x[t][k].
+// Each warp (32 lanes) owns 1 output row r across up to TB tokens, reading W[r] ONCE per tile of TB tokens via 128-bit uint4 loads (8 BF16 weights/iter).
+template <int TB>
+__global__ void __launch_bounds__(128) gemv_bf16_vec_k(
+    const uint16_t* __restrict__ W, int rows, int K,
+    const float* __restrict__ x, int N, float* __restrict__ out) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r = blockIdx.x * 4 + warp;
+    const int t0 = blockIdx.y * TB;
+    if (r >= rows || t0 >= N) return;
+    const int nt = (t0 + TB <= N) ? TB : (N - t0);
+    const uint4* Wr = reinterpret_cast<const uint4*>(W + static_cast<size_t>(r) * K);
+    const int K8 = K >> 3;
+    float acc[TB];
+#pragma unroll
+    for (int t = 0; t < TB; ++t) acc[t] = 0.0f;
+    for (int k8 = lane; k8 < K8; k8 += 32) {
+        const uint4 wq = Wr[k8];
+        const float w0 = __uint_as_float((wq.x & 0xFFFFu) << 16);
+        const float w1 = __uint_as_float(wq.x & 0xFFFF0000u);
+        const float w2 = __uint_as_float((wq.y & 0xFFFFu) << 16);
+        const float w3 = __uint_as_float(wq.y & 0xFFFF0000u);
+        const float w4 = __uint_as_float((wq.z & 0xFFFFu) << 16);
+        const float w5 = __uint_as_float(wq.z & 0xFFFF0000u);
+        const float w6 = __uint_as_float((wq.w & 0xFFFFu) << 16);
+        const float w7 = __uint_as_float(wq.w & 0xFFFF0000u);
+        const int k = k8 << 3;
+#pragma unroll
+        for (int t = 0; t < TB; ++t) {
+            if (t < nt) {
+                const float4* xt = reinterpret_cast<const float4*>(x + static_cast<size_t>(t0 + t) * K + k);
+                const float4 a = xt[0];
+                const float4 b = xt[1];
+                acc[t] = fmaf(w0, a.x, acc[t]);
+                acc[t] = fmaf(w1, a.y, acc[t]);
+                acc[t] = fmaf(w2, a.z, acc[t]);
+                acc[t] = fmaf(w3, a.w, acc[t]);
+                acc[t] = fmaf(w4, b.x, acc[t]);
+                acc[t] = fmaf(w5, b.y, acc[t]);
+                acc[t] = fmaf(w6, b.z, acc[t]);
+                acc[t] = fmaf(w7, b.w, acc[t]);
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < TB; ++t) {
+        if (t < nt) {
+            float v = acc[t];
+#pragma unroll
+            for (int o = 16; o >= 1; o >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, o);
+            if (lane == 0) out[static_cast<size_t>(t0 + t) * rows + r] = v;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(128) gemv_bf16_scalar_k(
+    const uint16_t* __restrict__ W, int rows, int K,
+    const float* __restrict__ x, int N, float* __restrict__ out) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r = blockIdx.x * 4 + warp;
+    const int t = blockIdx.y;
+    if (r >= rows || t >= N) return;
+    const uint16_t* Wr = W + static_cast<size_t>(r) * K;
+    const float* xt = x + static_cast<size_t>(t) * K;
+    float acc = 0.0f;
+    for (int k = lane; k < K; k += 32) {
+        acc = fmaf(__uint_as_float(static_cast<uint32_t>(Wr[k]) << 16), xt[k], acc);
+    }
+#pragma unroll
+    for (int o = 16; o >= 1; o >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, o);
+    if (lane == 0) out[static_cast<size_t>(t) * rows + r] = acc;
+}
+
+void gemv_bf16(const uint16_t* W, int rows, int K, const float* x, int N, float* out, cudaStream_t s) {
+    if (N <= 0 || rows <= 0) return;
+    if ((K & 7) == 0) {
+        const int gx = (rows + 3) / 4;
+        if (N == 1) gemv_bf16_vec_k<1><<<dim3(gx, 1), 128, 0, s>>>(W, rows, K, x, N, out);
+        else gemv_bf16_vec_k<4><<<dim3(gx, (N + 3) / 4), 128, 0, s>>>(W, rows, K, x, N, out);
+    } else {
+        gemv_bf16_scalar_k<<<dim3((rows + 3) / 4, N), 128, 0, s>>>(W, rows, K, x, N, out);
+    }
+}
+
+inline uint16_t f32_to_bf16(float x) {
+    uint32_t u = 0;
+    std::memcpy(&u, &x, 4);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    const uint32_t bias = 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>((u + bias) >> 16);
+}
+
 }  // namespace
 
 struct Q4Mtp::Impl {
-    struct Hc { const float *norm = nullptr, *down = nullptr, *up = nullptr, *inject = nullptr; };
+    struct Hc { const float* norm = nullptr; const uint16_t *down = nullptr, *up = nullptr, *inject = nullptr; };
     Q4Cfg c;
     int device = 0;
-    // weights (fp32)
-    float* warena = nullptr;
+    // weights (norms/gammas fp32, trunk matrices bf16: halves VRAM & HBM bandwidth with zero loss vs on-disk BF16)
+    void* warena = nullptr;
     size_t warena_bytes = 0;
-    const float *emb_n1 = nullptr, *hid_n1 = nullptr, *fc_emb = nullptr, *fc_hid = nullptr;
+    const float *emb_n1 = nullptr, *hid_n1 = nullptr;
+    const uint16_t *fc_emb = nullptr, *fc_hid = nullptr;
     Hc ahc, mhc, fhc;
-    const float *wq = nullptr, *wk = nullptr, *wv = nullptr, *wo = nullptr, *w_ix = nullptr;
-    const float *router = nullptr, *sh_g = nullptr, *sh_u = nullptr, *sh_d = nullptr, *sh_gate = nullptr;
+    const uint16_t *wq = nullptr, *wk = nullptr, *wv = nullptr, *wo = nullptr, *w_ix = nullptr;
+    const uint16_t *router = nullptr, *sh_g = nullptr, *sh_u = nullptr, *sh_d = nullptr, *sh_gate = nullptr;
     float* gamma = nullptr;     // q_g | k_g | ixq_g | ixk_g (1 + w)
     AttnWeights aw;
     // experts
@@ -141,11 +236,11 @@ struct Q4Mtp::Impl {
 
     void hc_read(const Hc& w, const float* R, int n, bool inject, float* xout) {
         gpu::hc_norm(R, w.norm, n, c.hc, c.D, c.eps, hn, s);
-        L::gemv_f32(w.down, c.hc_rank, c.hcD(), hn, n, t, s);
+        gemv_bf16(w.down, c.hc_rank, c.hcD(), hn, n, t, s);
         gpu::hc_down_act(t, n, c.hc_rank, c.hc, s);
-        L::gemv_f32(w.up, c.hcD(), c.hc_rank, t, n, u, s);
+        gemv_bf16(w.up, c.hcD(), c.hc_rank, t, n, u, s);
         gpu::hc_mix(u, hn, n, c.hc, c.D, xout, s);
-        if (inject) L::gemv_f32(w.inject, c.hc, c.hcD(), hn, n, raw, s);
+        if (inject) gemv_bf16(w.inject, c.hc, c.hcD(), hn, n, raw, s);
     }
     void moe_routed(int n) {
         const int P = n * c.top_k;
@@ -186,38 +281,55 @@ bool Q4Mtp::load(const Q4File& f, int device, std::string& err) {
     const Q4Cfg& c = I.c;
     if (!cu_ok(cudaSetDevice(device), "cudaSetDevice", err)) return false;
     if (f.man().shard_role.rfind("mtp", 0) != 0) { err = "not an MTP sidecar (shard_role '" + f.man().shard_role + "')"; return false; }
-    // ---- trunk: one fp32 arena
-    struct Item { std::string name; int64_t numel; float add; const float** dst; };
+    // ---- trunk: one arena (norms/gammas fp32, projection matrices bf16)
+    struct ItemF32 { std::string name; int64_t numel; float add; const float** dst; };
+    struct ItemBF16 { std::string name; int64_t numel; const uint16_t** dst; };
     const std::string a = "mtp.layers.0.attn_hyper_connection.", m = "mtp.layers.0.mlp_hyper_connection.", fh = "mtp.hyper_connection_mixer.", sa = "mtp.layers.0.self_attn.", ml = "mtp.layers.0.mlp.";
     const int64_t D = c.D, HD = c.hcD(), R = c.hc_rank;
-    std::vector<Item> items = {
-        {"mtp.pre_fc_norm_embedding.weight", D, 1.0f, &I.emb_n1}, {"mtp.pre_fc_norm_hidden.weight", HD, 1.0f, &I.hid_n1},
-        {"mtp.fc_embedding.weight", D * D, 0, &I.fc_emb}, {"mtp.fc_hidden.weight", D * D, 0, &I.fc_hid},
-        {a + "hc_norm.weight", HD, 0, &I.ahc.norm}, {a + "input_mix_weight_down.weight", R * HD, 0, &I.ahc.down}, {a + "input_mix_weight_up.weight", R * HD, 0, &I.ahc.up},
-        {a + "block_inject_weight.weight", c.hc * HD, 0, &I.ahc.inject},
-        {m + "hc_norm.weight", HD, 0, &I.mhc.norm}, {m + "input_mix_weight_down.weight", R * HD, 0, &I.mhc.down}, {m + "input_mix_weight_up.weight", R * HD, 0, &I.mhc.up},
-        {m + "block_inject_weight.weight", c.hc * HD, 0, &I.mhc.inject},
-        {fh + "hc_norm.weight", HD, 0, &I.fhc.norm}, {fh + "input_mix_weight_down.weight", R * HD, 0, &I.fhc.down}, {fh + "input_mix_weight_up.weight", R * HD, 0, &I.fhc.up},
-        {sa + "q_proj.weight", int64_t(c.n_head) * 2 * c.head_dim * D, 0, &I.wq}, {sa + "k_proj.weight", int64_t(c.kv_dim()) * D, 0, &I.wk}, {sa + "v_proj.weight", int64_t(c.kv_dim()) * D, 0, &I.wv},
-        {sa + "o_proj.weight", D * c.q_dim(), 0, &I.wo}, {sa + "indexer.index_qk_proj.weight", int64_t(c.ix_heads + c.ix_kv_heads) * c.ix_dim * D, 0, &I.w_ix},
-        {ml + "gate.weight", int64_t(c.n_exp) * D, 0, &I.router}, {ml + "shared_expert.gate_proj.weight", int64_t(c.I_shared) * D, 0, &I.sh_g},
-        {ml + "shared_expert.up_proj.weight", int64_t(c.I_shared) * D, 0, &I.sh_u}, {ml + "shared_expert.down_proj.weight", D * c.I_shared, 0, &I.sh_d},
-        {ml + "shared_expert_gate.weight", D, 0, &I.sh_gate},
+    std::vector<ItemF32> items_f32 = {
+        {"mtp.pre_fc_norm_embedding.weight", D, 1.0f, &I.emb_n1},
+        {"mtp.pre_fc_norm_hidden.weight", HD, 1.0f, &I.hid_n1},
+        {a + "hc_norm.weight", HD, 0, &I.ahc.norm},
+        {m + "hc_norm.weight", HD, 0, &I.mhc.norm},
+        {fh + "hc_norm.weight", HD, 0, &I.fhc.norm},
+    };
+    std::vector<ItemBF16> items_bf16 = {
+        {"mtp.fc_embedding.weight", D * D, &I.fc_emb}, {"mtp.fc_hidden.weight", D * D, &I.fc_hid},
+        {a + "input_mix_weight_down.weight", R * HD, &I.ahc.down}, {a + "input_mix_weight_up.weight", R * HD, &I.ahc.up},
+        {a + "block_inject_weight.weight", c.hc * HD, &I.ahc.inject},
+        {m + "input_mix_weight_down.weight", R * HD, &I.mhc.down}, {m + "input_mix_weight_up.weight", R * HD, &I.mhc.up},
+        {m + "block_inject_weight.weight", c.hc * HD, &I.mhc.inject},
+        {fh + "input_mix_weight_down.weight", R * HD, &I.fhc.down}, {fh + "input_mix_weight_up.weight", R * HD, &I.fhc.up},
+        {sa + "q_proj.weight", int64_t(c.n_head) * 2 * c.head_dim * D, &I.wq}, {sa + "k_proj.weight", int64_t(c.kv_dim()) * D, &I.wk}, {sa + "v_proj.weight", int64_t(c.kv_dim()) * D, &I.wv},
+        {sa + "o_proj.weight", D * c.q_dim(), &I.wo}, {sa + "indexer.index_qk_proj.weight", int64_t(c.ix_heads + c.ix_kv_heads) * c.ix_dim * D, &I.w_ix},
+        {ml + "gate.weight", int64_t(c.n_exp) * D, &I.router}, {ml + "shared_expert.gate_proj.weight", int64_t(c.I_shared) * D, &I.sh_g},
+        {ml + "shared_expert.up_proj.weight", int64_t(c.I_shared) * D, &I.sh_u}, {ml + "shared_expert.down_proj.weight", D * c.I_shared, &I.sh_d},
+        {ml + "shared_expert_gate.weight", D, &I.sh_gate},
     };
     size_t total = 0;
     auto al = [](size_t x) { return (x + 255) & ~size_t(255); };
-    for (const Item& it : items) total += al(static_cast<size_t>(it.numel) * 4);
+    for (const ItemF32& it : items_f32) total += al(static_cast<size_t>(it.numel) * 4);
+    for (const ItemBF16& it : items_bf16) total += al(static_cast<size_t>(it.numel) * 2);
     const size_t gam_n = 2 * c.head_dim + 2 * c.ix_dim;
     total += al(gam_n * 4);
-    if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.warena), total), "cudaMalloc (MTP weights)", err)) return false;
+    if (!cu_ok(cudaMalloc(&I.warena, total), "cudaMalloc (MTP weights)", err)) return false;
     I.warena_bytes = total;
     size_t at = 0;
     std::vector<float> v;
-    for (const Item& it : items) {
+    std::vector<uint16_t> vb16;
+    for (const ItemF32& it : items_f32) {
         if (!read_vec(f, it.name, it.numel, it.add, v, err)) return false;
         if (!cu_ok(cudaMemcpy(reinterpret_cast<uint8_t*>(I.warena) + at, v.data(), v.size() * 4, cudaMemcpyHostToDevice), "MTP weights H2D", err)) return false;
         *it.dst = reinterpret_cast<const float*>(reinterpret_cast<uint8_t*>(I.warena) + at);
         at += al(v.size() * 4);
+    }
+    for (const ItemBF16& it : items_bf16) {
+        if (!read_vec(f, it.name, it.numel, 0.0f, v, err)) return false;
+        vb16.resize(v.size());
+        for (size_t i = 0; i < v.size(); ++i) vb16[i] = f32_to_bf16(v[i]);
+        if (!cu_ok(cudaMemcpy(reinterpret_cast<uint8_t*>(I.warena) + at, vb16.data(), vb16.size() * 2, cudaMemcpyHostToDevice), "MTP bf16 weights H2D", err)) return false;
+        *it.dst = reinterpret_cast<const uint16_t*>(reinterpret_cast<uint8_t*>(I.warena) + at);
+        at += al(vb16.size() * 2);
     }
     {   // attention gammas: 1 + w  (q_norm / k_norm [head_dim], indexer q / k layernorm [ix_dim])
         std::vector<float> g;
@@ -415,7 +527,7 @@ const float* Q4Mtp::selected_streams() const { return p_ ? p_->Rsel : nullptr; }
 uint64_t Q4Mtp::bytes() const { return p_->warena_bytes + p_->expert_bytes + p_->arena_bytes; }
 std::string Q4Mtp::report() const {
     char b[200];
-    std::snprintf(b, sizeof b, "MTP: weights %.0f MiB (fp32), experts %.0f MiB, scratch + KV %.0f MiB, load %.1f s", p_->warena_bytes / 1048576.0, p_->expert_bytes / 1048576.0, p_->arena_bytes / 1048576.0,
+    std::snprintf(b, sizeof b, "MTP: weights %.0f MiB (bf16), experts %.0f MiB, scratch + KV %.0f MiB, load %.1f s", p_->warena_bytes / 1048576.0, p_->expert_bytes / 1048576.0, p_->arena_bytes / 1048576.0,
                   p_->load_seconds);
     return b;
 }
@@ -459,20 +571,20 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
     }
     L::fwht128(E, Ex, n, D, s);
     rms_rows_kernel<<<n, 256, 0, s>>>(Ex, emb_n1, D, c.eps, en);
-    L::gemv_f32(fc_emb, D, D, en, n, e2, s);
+    gemv_bf16(fc_emb, D, D, en, n, e2, s);
     // h2 = fc_hidden @ rmsnorm_flat(R) per stream; Rm = h2 + e2
     sec("embed_fc_emb");
     rms_rows_kernel<<<n, 256, 0, s>>>(d_R, hid_n1, HD, c.eps, HN);
-    L::gemv_f32(fc_hid, D, D, HN, n * c.hc, H2, s);
+    gemv_bf16(fc_hid, D, D, HN, n * c.hc, H2, s);
     add_bcast_kernel<<<dim3((HD + 255) / 256, n), 256, 0, s>>>(H2, e2, c.hc, D, Rm);
     // attention half
     sec("fc_hid");
     hc_read(ahc, Rm, n, true, x);
     sec("hc_attn");
-    L::gemv_f32(wq, 2 * c.q_dim(), D, x, n, pq, s);
-    L::gemv_f32(wk, c.kv_dim(), D, x, n, pk, s);
-    L::gemv_f32(wv, c.kv_dim(), D, x, n, pv, s);
-    L::gemv_f32(w_ix, as.ix_width(), D, x, n, pix, s);
+    gemv_bf16(wq, 2 * c.q_dim(), D, x, n, pq, s);
+    gemv_bf16(wk, c.kv_dim(), D, x, n, pk, s);
+    gemv_bf16(wv, c.kv_dim(), D, x, n, pv, s);
+    gemv_bf16(w_ix, as.ix_width(), D, x, n, pix, s);
     sec("qkv_gemv");
     if (mode == 0) {
         if (!attn_run(as, aw, ast, asc, pq, pk, pv, pix, n, pos0, po, s, err, aopt, nullptr)) return false;
@@ -481,19 +593,19 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
         if (mode == 2 && !attn_window_commit_dev(as, aw, ast, win, vb, n, keep_dev, s, err)) return false;
     }
     sec("attn_run");
-    L::gemv_f32(wo, D, c.q_dim(), po, n, y, s);
+    gemv_bf16(wo, D, c.q_dim(), po, n, y, s);
     gpu::hc_inject(Rm, y, raw, n, c.hc, D, s);
     // MoE half
     sec("o_inject");
     hc_read(mhc, Rm, n, true, x);
     sec("hc_mlp");
-    L::gemv_f32(router, c.n_exp, D, x, n, rlog, s);
+    gemv_bf16(router, c.n_exp, D, x, n, rlog, s);
     gpu::route_topk(rlog, n, c.n_exp, c.top_k, c.norm_topk, ridx, rw, s);
-    L::gemv_f32(sh_g, c.I_shared, D, x, n, shg, s);
-    L::gemv_f32(sh_u, c.I_shared, D, x, n, shu, s);
+    gemv_bf16(sh_g, c.I_shared, D, x, n, shg, s);
+    gemv_bf16(sh_u, c.I_shared, D, x, n, shu, s);
     swiglu_kernel<<<(n * c.I_shared + 255) / 256, 256, 0, s>>>(shg, shu, n * c.I_shared, sha);
-    L::gemv_f32(sh_d, D, c.I_shared, sha, n, shy, s);
-    L::gemv_f32(sh_gate, 1, D, x, n, sg, s);
+    gemv_bf16(sh_d, D, c.I_shared, sha, n, shy, s);
+    gemv_bf16(sh_gate, 1, D, x, n, sg, s);
     sec("router_shared");
     L::fwht128(x, xr, n, D, s);
     moe_routed(n);
@@ -584,31 +696,31 @@ bool Q4Mtp::step_segments(const int* slots_of, const float* d_R, const int* src_
     }
     L::fwht128(I.E, I.Ex, n, D, s);
     rms_rows_kernel<<<n, 256, 0, s>>>(I.Ex, I.emb_n1, D, c.eps, I.en);
-    L::gemv_f32(I.fc_emb, D, D, I.en, n, I.e2, s);
+    gemv_bf16(I.fc_emb, D, D, I.en, n, I.e2, s);
     rms_rows_kernel<<<n, 256, 0, s>>>(d_R_use, I.hid_n1, HD, c.eps, I.HN);
-    L::gemv_f32(I.fc_hid, D, D, I.HN, n * c.hc, I.H2, s);
+    gemv_bf16(I.fc_hid, D, D, I.HN, n * c.hc, I.H2, s);
     add_bcast_kernel<<<dim3((HD + 255) / 256, n), 256, 0, s>>>(I.H2, I.e2, c.hc, D, I.Rm);
     I.hc_read(I.ahc, I.Rm, n, true, I.x);
-    L::gemv_f32(I.wq, 2 * c.q_dim(), D, I.x, n, I.pq, s);
-    L::gemv_f32(I.wk, c.kv_dim(), D, I.x, n, I.pk, s);
-    L::gemv_f32(I.wv, c.kv_dim(), D, I.x, n, I.pv, s);
-    L::gemv_f32(I.w_ix, I.as.ix_width(), D, I.x, n, I.pix, s);
+    gemv_bf16(I.wq, 2 * c.q_dim(), D, I.x, n, I.pq, s);
+    gemv_bf16(I.wk, c.kv_dim(), D, I.x, n, I.pk, s);
+    gemv_bf16(I.wv, c.kv_dim(), D, I.x, n, I.pv, s);
+    gemv_bf16(I.w_ix, I.as.ix_width(), D, I.x, n, I.pix, s);
     for (int j = 0; j < B; ++j) {
         const size_t r = static_cast<size_t>(row0[j]);
         if (!attn_run(I.as, I.aw, I.asts[slots_of[j]], I.asc, I.pq + r * 2 * c.q_dim(), I.pk + r * c.kv_dim(), I.pv + r * c.kv_dim(), I.pix + r * I.as.ix_width(),
                       lens[j], pos0[j], I.po + r * c.q_dim(), s, err, I.aopt, nullptr))
             return false;
     }
-    L::gemv_f32(I.wo, D, c.q_dim(), I.po, n, I.y, s);
+    gemv_bf16(I.wo, D, c.q_dim(), I.po, n, I.y, s);
     gpu::hc_inject(I.Rm, I.y, I.raw, n, c.hc, D, s);
     I.hc_read(I.mhc, I.Rm, n, true, I.x);
-    L::gemv_f32(I.router, c.n_exp, D, I.x, n, I.rlog, s);
+    gemv_bf16(I.router, c.n_exp, D, I.x, n, I.rlog, s);
     gpu::route_topk(I.rlog, n, c.n_exp, c.top_k, c.norm_topk, I.ridx, I.rw, s);
-    L::gemv_f32(I.sh_g, c.I_shared, D, I.x, n, I.shg, s);
-    L::gemv_f32(I.sh_u, c.I_shared, D, I.x, n, I.shu, s);
+    gemv_bf16(I.sh_g, c.I_shared, D, I.x, n, I.shg, s);
+    gemv_bf16(I.sh_u, c.I_shared, D, I.x, n, I.shu, s);
     swiglu_kernel<<<(n * c.I_shared + 255) / 256, 256, 0, s>>>(I.shg, I.shu, n * c.I_shared, I.sha);
-    L::gemv_f32(I.sh_d, D, c.I_shared, I.sha, n, I.shy, s);
-    L::gemv_f32(I.sh_gate, 1, D, I.x, n, I.sg, s);
+    gemv_bf16(I.sh_d, D, c.I_shared, I.sha, n, I.shy, s);
+    gemv_bf16(I.sh_gate, 1, D, I.x, n, I.sg, s);
     L::fwht128(I.x, I.xr, n, D, s);
     I.moe_routed(n);
     gpu::moe_merge(I.ye, I.rw, I.shy, I.sg, n, c.top_k, D, I.y, s);
@@ -728,7 +840,7 @@ bool Q4Mtp::Impl::run_graph(cudaGraphExec_t& ge, int& state, const std::function
 bool Q4Mtp::spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std::string& err) {
     Impl& I = *p_;
     cudaStream_t s = I.s;
-    if (N != I.K + 1) { err = "spec: window size does not match K"; return false; }
+    if (N < 2 || N > 16) { err = "spec: window size out of range (" + std::to_string(N) + ")"; return false; }
     auto refresh = [&](cudaStream_t st) -> bool {
         gpu::build_refresh_ids(sd.ids, sd.am, sd.keep, N, I.d_ids, st);
         attn_win_set_pos_dev(I.as, I.win, sd.p0, 0, N, st);
@@ -912,13 +1024,42 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
         const char* e = std::getenv("STRATA_Q4_MTP_ADAPTIVE");
         return !(e && e[0] == '0');
     }();
+    static const bool suffix_on = [] {
+        const char* e = std::getenv("STRATA_Q4_MTP_SUFFIX");
+        return !(e && e[0] == '0');
+    }();
+    auto find_suffix_draft = [](const std::vector<int>& h, int max_k, int min_ng, int* out_dr, int& out_ng) -> int {
+        const int n = static_cast<int>(h.size());
+        if (n < 12 || max_k < 5) return 0;
+        const int scan_lo = std::max(0, n - 16384);
+        const int last_tok = h[n - 1];
+        for (int ng = 8; ng >= min_ng; --ng) {
+            if (n < ng + 5) continue;
+            for (int p = n - 2; p >= scan_lo + ng - 1; --p) {
+                if (h[p] != last_tok) continue;
+                bool ok = true;
+                for (int j = 1; j < ng; ++j) {
+                    if (h[p - j] != h[n - 1 - j]) { ok = false; break; }
+                }
+                if (ok) {
+                    const int avail = std::min(max_k, (n - 1) - p);
+                    if (avail >= 5) {
+                        for (int j = 0; j < avail; ++j) out_dr[j] = h[p + 1 + j];
+                        out_ng = ng;
+                        return avail;
+                    }
+                }
+            }
+        }
+        return 0;
+    };
     const int gpu_topk = (sampled && topk_on && !sp.has_penalty() && sp.temperature > 0.0f)
                              ? std::min(std::max(1, sp.top_k), 64)
                              : 0;
     const int vocab_cap = (mtp_.head_rows() > 0 && mtp_.head_rows() < V) ? mtp_.head_rows() : V;
     end = DecodeEnd::Done;
     if (!eng_.window_ok(K + 1)) { end = DecodeEnd::NeedPlain; return true; }
-    int win[16], rep[16];
+    int win[16], rep[16], sdr[16];
     int top_ids[16 * 64];
     float top_vals[16 * 64];
     std::vector<float> win_lg, copy, plain_lg;
@@ -932,9 +1073,25 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
     int plain_budget = 24;
     int ascii_streak = 0;
     bool just_probed = false;
+    int suffix_cool = 0;
     while (made < limit) {
         if (cancelled && cancelled()) { end = DecodeEnd::Cancel; return true; }
-        if (adaptive_on && plain_left > 0) {
+        // Suffix Burst: zero-cost n-gram lookup over prompt + history.
+        // Only activate when sampled (temp > 0 / penalties) or during low-hit / Chinese bypass so high-hit greedy code stays on fast N=3 BF16 MTP (~55 tok/s).
+        int k_use = K;
+        bool from_suffix = false;
+        const bool suffix_eligible = sampled || plain_left > 0 || oov_streak >= 1 || acc_ema < 1.00;
+        if (suffix_on && suffix_eligible && suffix_cool == 0) {
+            const int room_k = std::min(9, std::min(eng_.opt.max_ctx - eng_.pos() - 1, limit - made - 1));
+            if (room_k >= 5) {
+                const int min_ng = (plain_left > 0 || acc_ema < 1.1) ? 5 : 6;
+                int matched_ng = 0;
+                const int avail = find_suffix_draft(seq, room_k, min_ng, sdr, matched_ng);
+                if (avail >= 9 && matched_ng >= 7 && eng_.window_ok(10)) { k_use = 9; from_suffix = true; }
+                else if (avail >= 5 && eng_.window_ok(6)) { k_use = 5; from_suffix = true; }
+            }
+        }
+        if (!from_suffix && adaptive_on && plain_left > 0) {
             if (eng_.pos() + 1 > eng_.opt.max_ctx) { end = DecodeEnd::NeedPlain; return true; }
             int nxt = -1;
             if (!sampled) {
@@ -958,6 +1115,7 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
             ++made;
             if (!emit(nxt)) { end = DecodeEnd::Stopped; return true; }
             if (made >= limit) break;
+            if (suffix_cool > 0) --suffix_cool;
             // Pure ASCII / English / code tokens in Qwen4 BPE sit predominantly below 16384 (0 CJK below 95726).
             // Require 16 consecutive < 16384 tokens so inline English terms ("KV Cache", "Transformer") or Markdown
             // headings inside Chinese prose do not prematurely abort bypass, while real code blocks resume MTP within ~2 lines.
@@ -977,39 +1135,40 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
             }
             continue;
         }
-        if (eng_.pos() + K + 1 > eng_.opt.max_ctx || limit - made < K + 1) { end = DecodeEnd::NeedPlain; return true; }   // no room, or a window could produce tokens beyond the limit (they would be fed for nothing)
+        const int N_use = k_use + 1;
+        if (eng_.pos() + N_use > eng_.opt.max_ctx || limit - made < N_use) { end = DecodeEnd::NeedPlain; return true; }   // no room, or a window could produce tokens beyond the limit (they would be fed for nothing)
         const auto t0 = clk::now();
         win[0] = seq.back();   // the pending token: emitted and counted, not yet fed
-        for (int j = 0; j < K; ++j) win[1 + j] = dr_[j];
+        for (int j = 0; j < k_use; ++j) win[1 + j] = from_suffix ? sdr[j] : dr_[j];
         int keep = 1, next_tok = -1;
         if (!sampled) {
-            if (!eng_.spec_launch(win, K + 1, err)) return false;
-            if (!mtp_.spec_enqueue_wait(eng_.spec_dev(), K + 1, rep, err)) return false;
+            if (!eng_.spec_launch(win, N_use, err)) return false;
+            if (!mtp_.spec_enqueue_wait(eng_.spec_dev(), N_use, rep, err)) return false;
             keep = rep[0];
-            if (keep < 1 || keep > K + 1) { err = "spec: bad accepted count " + std::to_string(keep); return false; }
-            next_tok = rep[keep];   // the target's token of window row keep - 1
+            if (keep < 1 || keep > N_use) { err = "spec: bad accepted count " + std::to_string(keep); return false; }
+            next_tok = rep[8];   // am[keep - 1] packed by pack_report_kernel for any N <= 16
             if (st) {
-                for (int j = 0; j <= std::min(keep - 1, K - 1); ++j) st->tried[j]++;
-                for (int j = 0; j < keep - 1; ++j) st->accepted[j]++;
+                for (int j = 0; j <= std::min(keep - 1, k_use - 1); ++j) st->tried[std::min(j, 3)]++;
+                for (int j = 0; j < keep - 1; ++j) st->accepted[std::min(j, 3)]++;
             }
         } else {
-            if (!eng_.spec_launch(win, K + 1, err, true)) return false;
+            if (!eng_.spec_launch(win, N_use, err, true)) return false;
             bool used_topk = false;
             if (gpu_topk > 0) {
-                if (!eng_.spec_topk(K + 1, gpu_topk, top_ids, top_vals, err)) return false;
+                if (!eng_.spec_topk(N_use, gpu_topk, top_ids, top_vals, err)) return false;
                 bool ok_finite = true;
-                for (int j = 0; j < K + 1; ++j) {
+                for (int j = 0; j < N_use; ++j) {
                     if (!std::isfinite(top_vals[j * gpu_topk]) || top_ids[j * gpu_topk] < 0) { ok_finite = false; break; }
                 }
                 if (ok_finite) {
                     used_topk = true;
-                    for (int j = 0; j < K; ++j) {
+                    for (int j = 0; j < k_use; ++j) {
                         make_dist_topk(top_ids + j * gpu_topk, top_vals + j * gpu_topk, gpu_topk, sp, dist);
                         const int d = win[1 + j];
-                        if (st) st->tried[j]++;
+                        if (st) st->tried[std::min(j, 3)]++;
                         const double u = std::uniform_real_distribution<double>(0, 1)(rng);
                         if (u < dist.prob_of(d)) {
-                            if (st) st->accepted[j]++;
+                            if (st) st->accepted[std::min(j, 3)]++;
                             ++keep;
                             continue;
                         }
@@ -1017,23 +1176,23 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                         break;
                     }
                     if (next_tok < 0) {
-                        make_dist_topk(top_ids + K * gpu_topk, top_vals + K * gpu_topk, gpu_topk, sp, dist);
+                        make_dist_topk(top_ids + k_use * gpu_topk, top_vals + k_use * gpu_topk, gpu_topk, sp, dist);
                         next_tok = dist.draw(rng);
                     }
                 }
             }
             if (!used_topk) {
-                if (win_lg.size() < static_cast<size_t>(K + 1) * V) win_lg.resize(static_cast<size_t>(K + 1) * V);
-                if (!eng_.spec_logits(win_lg.data(), K + 1, err)) return false;
-                // lossless acceptance of the greedy drafts (point-mass proposals): draft d at row j is kept with probability p_j(d); a rejection draws from p_j without d; all kept: a bonus from row K
+                if (win_lg.size() < static_cast<size_t>(N_use) * V) win_lg.resize(static_cast<size_t>(N_use) * V);
+                if (!eng_.spec_logits(win_lg.data(), N_use, err)) return false;
+                // lossless acceptance of the greedy drafts (point-mass proposals): draft d at row j is kept with probability p_j(d); a rejection draws from p_j without d; all kept: a bonus from row k_use
                 hist = seq;   // penalties see the tokens up to the row's input
-                for (int j = 0; j < K; ++j) {
+                for (int j = 0; j < k_use; ++j) {
                     make_dist(win_lg.data() + static_cast<size_t>(j) * V, V, sp, hist, copy, scratch, dist);
                     const int d = win[1 + j];
-                    if (st) st->tried[j]++;
+                    if (st) st->tried[std::min(j, 3)]++;
                     const double u = std::uniform_real_distribution<double>(0, 1)(rng);
                     if (u < dist.prob_of(d)) {
-                        if (st) st->accepted[j]++;
+                        if (st) st->accepted[std::min(j, 3)]++;
                         ++keep;
                         hist.push_back(d);
                         continue;
@@ -1042,19 +1201,19 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                     break;
                 }
                 if (next_tok < 0) {
-                    make_dist(win_lg.data() + static_cast<size_t>(K) * V, V, sp, hist, copy, scratch, dist);
+                    make_dist(win_lg.data() + static_cast<size_t>(k_use) * V, V, sp, hist, copy, scratch, dist);
                     next_tok = dist.draw(rng);
                 }
             }
             if (!eng_.spec_commit_keep(keep, next_tok, err)) return false;
-            if (!mtp_.spec_enqueue_wait(eng_.spec_dev(), K + 1, rep, err)) return false;
+            if (!mtp_.spec_enqueue_wait(eng_.spec_dev(), N_use, rep, err)) return false;
         }
         eng_.spec_finish(keep);
         mtp_pos_ = eng_.pos();
         for (int j = 0; j < K; ++j) dr_[j] = rep[5 + j];
         if (st) { ++st->rounds; st->verify_ms += std::chrono::duration<double, std::milli>(clk::now() - t0).count(); }
         // the tokens of this round: the kept drafts, then the new pending one.  All of them are fed / pending in the engine (so they go to seq), emission stops at the limit or when emit says so.
-        int produced[8], np = 0;
+        int produced[16], np = 0;
         for (int j = 0; j < keep - 1; ++j) produced[np++] = win[1 + j];
         produced[np++] = next_tok;
         for (int i = 0; i < np; ++i) seq.push_back(produced[i]);
@@ -1065,41 +1224,46 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                 if (!emit(produced[i])) stop = true;
             }
         if (stop) { end = DecodeEnd::Stopped; return true; }
-        if (adaptive_on && made < limit) {
-            const int acc = keep - 1;
-            acc_ema = 0.65 * acc_ema + 0.35 * static_cast<double>(acc);
-            // Qwen4 vocab has 0 CJK below 95726 (all 55,328 CJK tokens live >= 95726), while 64,794 pure-ASCII tokens live in [65536, 95725].
-            const bool cjk_oov_miss = (keep == 1 && next_tok >= vocab_cap && next_tok >= 95726);
-            if (just_probed) {
-                just_probed = false;
-                if (keep == 1) {
-                    plain_budget = std::min(96, plain_budget * 2);
-                    plain_left = plain_budget;
-                    low_streak = 0;
-                    oov_streak = 0;
-                    ascii_streak = 0;
-                } else if (keep >= K + 1) {
-                    // Full draft acceptance (e.g. code/English resumed): reset bypass state cleanly.
-                    plain_budget = 24;
-                    acc_ema = 1.4;
-                    low_streak = 0;
-                    oov_streak = 0;
+        if (from_suffix) {
+            suffix_cool = (keep <= 2) ? 4 : 0;
+        } else {
+            if (suffix_cool > 0) --suffix_cool;
+            if (adaptive_on && made < limit) {
+                const int acc = keep - 1;
+                acc_ema = 0.65 * acc_ema + 0.35 * static_cast<double>(acc);
+                // Qwen4 vocab has 0 CJK below 95726 (all 55,328 CJK tokens live >= 95726), while 64,794 pure-ASCII tokens live in [65536, 95725].
+                const bool cjk_oov_miss = (keep == 1 && next_tok >= vocab_cap && next_tok >= 95726);
+                if (just_probed) {
+                    just_probed = false;
+                    if (keep == 1) {
+                        plain_budget = std::min(96, plain_budget * 2);
+                        plain_left = plain_budget;
+                        low_streak = 0;
+                        oov_streak = 0;
+                        ascii_streak = 0;
+                    } else if (keep >= K + 1) {
+                        // Full draft acceptance (e.g. code/English resumed): reset bypass state cleanly.
+                        plain_budget = 24;
+                        acc_ema = 1.4;
+                        low_streak = 0;
+                        oov_streak = 0;
+                    } else {
+                        // Marginal probe (keep == 2): stay in MTP for one more round on probation without inflating acc_ema.
+                        acc_ema = std::min(acc_ema, 0.70);
+                        low_streak = 3;
+                        oov_streak = 0;
+                    }
                 } else {
-                    // Marginal probe (keep == 2): stay in MTP for one more round on probation without inflating acc_ema.
-                    acc_ema = std::min(acc_ema, 0.70);
-                    low_streak = 3;
-                    oov_streak = 0;
-                }
-            } else {
-                if (cjk_oov_miss) ++oov_streak;
-                else oov_streak = 0;
-                if (acc_ema < 0.72) ++low_streak;
-                else low_streak = 0;
-                if (oov_streak >= 2 || low_streak >= 4) {
-                    plain_left = plain_budget;
-                    low_streak = 0;
-                    oov_streak = 0;
-                    ascii_streak = 0;
+                    if (cjk_oov_miss) ++oov_streak;
+                    else oov_streak = 0;
+                    if (acc_ema < 0.72) ++low_streak;
+                    else low_streak = 0;
+                    if (oov_streak >= 2 || low_streak >= 4) {
+                        plain_left = plain_budget;
+                        low_streak = 0;
+                        oov_streak = 0;
+                        ascii_streak = 0;
+                    }
                 }
             }
         }

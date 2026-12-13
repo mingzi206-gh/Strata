@@ -19,7 +19,7 @@ void build_refresh_ids(const int* win, const int* am, const int* keep, int n, in
 void select_row(const float* R, const int* keep, int n, int HD, float* out, cudaStream_t s);
 // *dst = *a + *b + add
 void scalar_sum(int* dst, const int* a, const int* b, int add, cudaStream_t s);
-// report[0] = *keep, report[1 + i] = am[i] (i < 4), report[5 + j] = dr[j] (j < 3)
+// report[0] = *keep, report[1 + i] = am[i] (i < 4), report[5 + j] = dr[j] (j < 3), report[8] = am[*keep - 1] (for N <= 16)
 void pack_report(const int* keep, const int* am, const int* dr, int* report, cudaStream_t s);
 
 }  // namespace strata::q4lite::gpu
