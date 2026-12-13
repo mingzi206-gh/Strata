@@ -89,6 +89,8 @@ public:
     // Runs ids[0..N) at positions pos .. pos+N-1.  Logits of the LAST n_logits of them go to `logits` [n_logits][V].
     // argmax_out (optional, n_logits ints): the greedy token of each returned logits row, computed on the device (logits may then be null: no logits D2H)
     bool forward(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err, int* argmax_out = nullptr);
+    // Single/multi-token forward returning GPU top-K (K <= 64) ids and logits per row without full-vocab D2H (uses N=1 CUDA graph when N == 1).
+    bool forward_topk(const int* ids, int N, int K, int* top_ids, float* top_vals, std::string& err);
     // the residual streams [N][hc*D] after the last layer for the last forward() (for the R39 comparison)
     bool last_streams(std::vector<float>& out, int rows, std::string& err);
     // the ids of the NEXT forward() call (a prefill chunk): the engine gathers their PLE rows on the host while the GPU runs the current chunk.  Optional; one use (cleared by forward and reset).
@@ -111,6 +113,7 @@ public:
     // count and calls spec_commit_keep: lossless speculative SAMPLING with the greedy drafts as point-mass proposals, penalties and filters applied on the host)
     bool spec_launch(const int* ids, int N, std::string& err, bool sample = false);
     bool spec_logits(float* host, int N, std::string& err);                  // blocking: the N x V logits of the sampling window
+    bool spec_topk(int N, int K, int* host_ids, float* host_vals, std::string& err);   // blocking: GPU top-K (K <= 64) of the sampling window without full-vocab D2H
     bool spec_commit_keep(int keep, int next_tok, std::string& err);       // commit graph with the host's accepted count (keep in 1..N, next_tok: the token that follows the kept rows)
     void spec_finish(int keep);
     struct SpecDev { const int* ids; const int* am; const int* keep; const int* p0; const float* R; };

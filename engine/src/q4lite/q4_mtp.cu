@@ -10,7 +10,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -318,6 +320,7 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
     const size_t win_b = al(attn_win_dev_bytes(I.as)), vb_b = al(attn_verify_bytes(I.as));
     total += asc_b + ast_b + static_cast<size_t>(I.nslots - 1) * ast_slot_b + win_b + vb_b + al(S * HD * 4) + al(M * HD * 4) + al(S * HD * 4) + al(64 * 4);
     if (!cu_ok(cudaMalloc(&I.arena, total), "cudaMalloc (MTP scratch + KV)", err)) return false;
+    if (!cu_ok(cudaMemset(I.arena, 0, total), "cudaMemset (MTP scratch + KV)", err)) return false;
     I.arena_bytes = total;
     uint8_t* p = static_cast<uint8_t*>(I.arena);
     auto take = [&](size_t b) { uint8_t* r = p; p += al(b); return static_cast<void*>(r); };
@@ -641,6 +644,7 @@ bool Q4Mtp::step_segments(const int* slots_of, const float* d_R, const int* src_
 // ------------------------------------------------------------------------------------------------ graph-based speculative cycle
 void Q4Mtp::set_graphs(bool on) { p_->use_graphs = on; }
 void Q4Mtp::set_head_rows(int n) { p_->head_rows = n; }
+int Q4Mtp::head_rows() const { return p_ ? p_->head_rows : 0; }
 
 bool Q4Mtp::load_screen(const Q4File& f, std::string& err) {
     Impl& I = *p_;
@@ -823,6 +827,41 @@ void make_dist(const float* lg_in, int V, const SpecSampling& q, const std::vect
     for (int i = 0; i < cut; ++i) d.pr[i] /= zc;
     d.n = cut;
 }
+
+void make_dist_topk(const int* ids, const float* vals, int k, const SpecSampling& q, Dist& d) {
+    if (q.temperature <= 0.0f) {
+        d.n = 1; d.idx[0] = ids[0]; d.pr[0] = 1.0;
+        return;
+    }
+    int n = 0;
+    double z = 0;
+    const double m = static_cast<double>(vals[0]);
+    for (int i = 0; i < k; ++i) {
+        if (ids[i] < 0) break;
+        d.idx[n] = ids[i];
+        d.pr[n] = std::exp((static_cast<double>(vals[i]) - m) / q.temperature);
+        z += d.pr[n];
+        ++n;
+    }
+    if (n == 0) { d.n = 1; d.idx[0] = 0; d.pr[0] = 1.0; return; }
+    int cut = n;
+    if (q.min_p > 0.0f) {
+        int c2 = 1;
+        while (c2 < n && d.pr[c2] >= q.min_p) ++c2;
+        cut = std::min(cut, c2);
+    }
+    double acc = 0;
+    if (q.top_p < 1.0f) {
+        for (int i = 0; i < cut; ++i) {
+            acc += d.pr[i] / z;
+            if (acc >= q.top_p) { cut = i + 1; break; }
+        }
+    }
+    double zc = 0;
+    for (int i = 0; i < cut; ++i) zc += d.pr[i];
+    for (int i = 0; i < cut; ++i) d.pr[i] /= zc;
+    d.n = cut;
+}
 }  // namespace
 
 
@@ -865,15 +904,79 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
     using clk = std::chrono::steady_clock;
     const int K = K_, V = eng_.vocab();
     const bool sampled = force_host || sp.temperature > 0.0f || sp.has_penalty();
+    static const bool topk_on = [] {
+        const char* e = std::getenv("STRATA_Q4_MTP_TOPK");
+        return !(e && e[0] == '0');
+    }();
+    static const bool adaptive_on = [] {
+        const char* e = std::getenv("STRATA_Q4_MTP_ADAPTIVE");
+        return !(e && e[0] == '0');
+    }();
+    const int gpu_topk = (sampled && topk_on && !sp.has_penalty() && sp.temperature > 0.0f)
+                             ? std::min(std::max(1, sp.top_k), 64)
+                             : 0;
+    const int vocab_cap = (mtp_.head_rows() > 0 && mtp_.head_rows() < V) ? mtp_.head_rows() : V;
     end = DecodeEnd::Done;
     if (!eng_.window_ok(K + 1)) { end = DecodeEnd::NeedPlain; return true; }
     int win[16], rep[16];
-    std::vector<float> win_lg, copy;
+    int top_ids[16 * 64];
+    float top_vals[16 * 64];
+    std::vector<float> win_lg, copy, plain_lg;
     std::vector<int> scratch, hist;
-    if (sampled) win_lg.resize(static_cast<size_t>(K + 1) * V);
+    if (sampled && gpu_topk == 0) win_lg.resize(static_cast<size_t>(K + 1) * V);
     Dist dist;
+    double acc_ema = 1.4;
+    int low_streak = 0;
+    int oov_streak = 0;
+    int plain_left = 0;
+    int plain_budget = 24;
+    int ascii_streak = 0;
+    bool just_probed = false;
     while (made < limit) {
         if (cancelled && cancelled()) { end = DecodeEnd::Cancel; return true; }
+        if (adaptive_on && plain_left > 0) {
+            if (eng_.pos() + 1 > eng_.opt.max_ctx) { end = DecodeEnd::NeedPlain; return true; }
+            int nxt = -1;
+            if (!sampled) {
+                if (!eng_.forward(&seq.back(), 1, 1, nullptr, err, &nxt)) return false;
+            } else if (gpu_topk > 0) {
+                if (!eng_.forward_topk(&seq.back(), 1, gpu_topk, top_ids, top_vals, err)) return false;
+                if (std::isfinite(top_vals[0]) && top_ids[0] >= 0) {
+                    make_dist_topk(top_ids, top_vals, gpu_topk, sp, dist);
+                    nxt = dist.draw(rng);
+                } else {
+                    if (!eng_.spec_logits(plain_lg.empty() ? (plain_lg.resize(V), plain_lg.data()) : plain_lg.data(), 1, err)) return false;
+                    make_dist(plain_lg.data(), V, sp, seq, copy, scratch, dist);
+                    nxt = dist.draw(rng);
+                }
+            } else {
+                if (!eng_.forward(&seq.back(), 1, 1, &plain_lg, err)) return false;
+                make_dist(plain_lg.data(), V, sp, seq, copy, scratch, dist);
+                nxt = dist.draw(rng);
+            }
+            seq.push_back(nxt);
+            ++made;
+            if (!emit(nxt)) { end = DecodeEnd::Stopped; return true; }
+            if (made >= limit) break;
+            // Pure ASCII / English / code tokens in Qwen4 BPE sit predominantly below 16384 (0 CJK below 95726).
+            // Require 16 consecutive < 16384 tokens so inline English terms ("KV Cache", "Transformer") or Markdown
+            // headings inside Chinese prose do not prematurely abort bypass, while real code blocks resume MTP within ~2 lines.
+            if (nxt >= 0 && nxt < std::min(vocab_cap, 16384)) {
+                if (++ascii_streak >= 16) plain_left = 1;
+            } else {
+                ascii_streak = 0;
+            }
+            if (--plain_left == 0) {
+                if (eng_.pos() + K + 1 <= eng_.opt.max_ctx && limit - made >= K + 1) {
+                    int d1 = 0;
+                    if (!mtp_.step(eng_.streams_dev(), &nxt, 1, eng_.pos() - 1, &d1, err)) return false;
+                    mtp_pos_ = eng_.pos();
+                    if (!mtp_.spec_prime(eng_.pos(), d1, dr_, err)) return false;
+                    just_probed = true;
+                }
+            }
+            continue;
+        }
         if (eng_.pos() + K + 1 > eng_.opt.max_ctx || limit - made < K + 1) { end = DecodeEnd::NeedPlain; return true; }   // no room, or a window could produce tokens beyond the limit (they would be fed for nothing)
         const auto t0 = clk::now();
         win[0] = seq.back();   // the pending token: emitted and counted, not yet fed
@@ -891,26 +994,57 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
             }
         } else {
             if (!eng_.spec_launch(win, K + 1, err, true)) return false;
-            if (!eng_.spec_logits(win_lg.data(), K + 1, err)) return false;
-            // lossless acceptance of the greedy drafts (point-mass proposals): draft d at row j is kept with probability p_j(d); a rejection draws from p_j without d; all kept: a bonus from row K
-            hist = seq;   // penalties see the tokens up to the row's input
-            for (int j = 0; j < K; ++j) {
-                make_dist(win_lg.data() + static_cast<size_t>(j) * V, V, sp, hist, copy, scratch, dist);
-                const int d = win[1 + j];
-                if (st) st->tried[j]++;
-                const double u = std::uniform_real_distribution<double>(0, 1)(rng);
-                if (u < dist.prob_of(d)) {
-                    if (st) st->accepted[j]++;
-                    ++keep;
-                    hist.push_back(d);
-                    continue;
+            bool used_topk = false;
+            if (gpu_topk > 0) {
+                if (!eng_.spec_topk(K + 1, gpu_topk, top_ids, top_vals, err)) return false;
+                bool ok_finite = true;
+                for (int j = 0; j < K + 1; ++j) {
+                    if (!std::isfinite(top_vals[j * gpu_topk]) || top_ids[j * gpu_topk] < 0) { ok_finite = false; break; }
                 }
-                next_tok = dist.draw(rng, d);
-                break;
+                if (ok_finite) {
+                    used_topk = true;
+                    for (int j = 0; j < K; ++j) {
+                        make_dist_topk(top_ids + j * gpu_topk, top_vals + j * gpu_topk, gpu_topk, sp, dist);
+                        const int d = win[1 + j];
+                        if (st) st->tried[j]++;
+                        const double u = std::uniform_real_distribution<double>(0, 1)(rng);
+                        if (u < dist.prob_of(d)) {
+                            if (st) st->accepted[j]++;
+                            ++keep;
+                            continue;
+                        }
+                        next_tok = dist.draw(rng, d);
+                        break;
+                    }
+                    if (next_tok < 0) {
+                        make_dist_topk(top_ids + K * gpu_topk, top_vals + K * gpu_topk, gpu_topk, sp, dist);
+                        next_tok = dist.draw(rng);
+                    }
+                }
             }
-            if (next_tok < 0) {
-                make_dist(win_lg.data() + static_cast<size_t>(K) * V, V, sp, hist, copy, scratch, dist);
-                next_tok = dist.draw(rng);
+            if (!used_topk) {
+                if (win_lg.size() < static_cast<size_t>(K + 1) * V) win_lg.resize(static_cast<size_t>(K + 1) * V);
+                if (!eng_.spec_logits(win_lg.data(), K + 1, err)) return false;
+                // lossless acceptance of the greedy drafts (point-mass proposals): draft d at row j is kept with probability p_j(d); a rejection draws from p_j without d; all kept: a bonus from row K
+                hist = seq;   // penalties see the tokens up to the row's input
+                for (int j = 0; j < K; ++j) {
+                    make_dist(win_lg.data() + static_cast<size_t>(j) * V, V, sp, hist, copy, scratch, dist);
+                    const int d = win[1 + j];
+                    if (st) st->tried[j]++;
+                    const double u = std::uniform_real_distribution<double>(0, 1)(rng);
+                    if (u < dist.prob_of(d)) {
+                        if (st) st->accepted[j]++;
+                        ++keep;
+                        hist.push_back(d);
+                        continue;
+                    }
+                    next_tok = dist.draw(rng, d);
+                    break;
+                }
+                if (next_tok < 0) {
+                    make_dist(win_lg.data() + static_cast<size_t>(K) * V, V, sp, hist, copy, scratch, dist);
+                    next_tok = dist.draw(rng);
+                }
             }
             if (!eng_.spec_commit_keep(keep, next_tok, err)) return false;
             if (!mtp_.spec_enqueue_wait(eng_.spec_dev(), K + 1, rep, err)) return false;
@@ -931,6 +1065,44 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                 if (!emit(produced[i])) stop = true;
             }
         if (stop) { end = DecodeEnd::Stopped; return true; }
+        if (adaptive_on && made < limit) {
+            const int acc = keep - 1;
+            acc_ema = 0.65 * acc_ema + 0.35 * static_cast<double>(acc);
+            // Qwen4 vocab has 0 CJK below 95726 (all 55,328 CJK tokens live >= 95726), while 64,794 pure-ASCII tokens live in [65536, 95725].
+            const bool cjk_oov_miss = (keep == 1 && next_tok >= vocab_cap && next_tok >= 95726);
+            if (just_probed) {
+                just_probed = false;
+                if (keep == 1) {
+                    plain_budget = std::min(96, plain_budget * 2);
+                    plain_left = plain_budget;
+                    low_streak = 0;
+                    oov_streak = 0;
+                    ascii_streak = 0;
+                } else if (keep >= K + 1) {
+                    // Full draft acceptance (e.g. code/English resumed): reset bypass state cleanly.
+                    plain_budget = 24;
+                    acc_ema = 1.4;
+                    low_streak = 0;
+                    oov_streak = 0;
+                } else {
+                    // Marginal probe (keep == 2): stay in MTP for one more round on probation without inflating acc_ema.
+                    acc_ema = std::min(acc_ema, 0.70);
+                    low_streak = 3;
+                    oov_streak = 0;
+                }
+            } else {
+                if (cjk_oov_miss) ++oov_streak;
+                else oov_streak = 0;
+                if (acc_ema < 0.72) ++low_streak;
+                else low_streak = 0;
+                if (oov_streak >= 2 || low_streak >= 4) {
+                    plain_left = plain_budget;
+                    low_streak = 0;
+                    oov_streak = 0;
+                    ascii_streak = 0;
+                }
+            }
+        }
     }
     return true;
 }

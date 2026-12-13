@@ -77,6 +77,7 @@ public:
     void set_graphs(bool on);
     bool load_screen(const Q4File& target, std::string& err);   // draft over the 65536 token ids of the target file's Section 2 screen head (S4_K)
     void set_head_rows(int n);          // draft over the first n token ids only (0 = all): cheaper lm_head, the target still verifies every token
+    int head_rows() const;              // active draft head row cap (0 = full vocab)
 
     uint64_t bytes() const;             // device bytes held (weights, experts, scratch, KV)
     std::string report() const;

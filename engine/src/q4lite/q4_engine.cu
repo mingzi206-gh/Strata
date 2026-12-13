@@ -730,6 +730,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         // ---- graph-based verify window (spec_launch): embed -> layers (window mixers: state untouched) -> head -> argmax -> accept (device keep), then the commit graph.
         // The first window of each size runs eagerly (kernel warm-up), the second one captures the two graphs, later ones launch them.  No host sync here.
         I.win_req = false;
+        if (I.gdn_pos_dirty) { I.mix->sync_gdn_pos(pos_); I.gdn_pos_dirty = false; }
         if (!I.mix->window_graph_ok(N)) { err = "window graphs are not available for N = " + std::to_string(N); return false; }
         if (N < 2 || N > 16 || n_logits != N) { err = "window: N must be 2..16 with logits for every row"; return false; }
         I.h_p0 = pos_;
@@ -898,6 +899,12 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (n_logits > 0 && argmax_out) {
             gpu::argmax_rows_q4(I.lg, n_logits, c.V, I.d_argmax, 0, s);
             if (!cu_ok(cudaMemcpyAsync(argmax_out, I.d_argmax, n_logits * sizeof(int), cudaMemcpyDeviceToHost, s), "argmax D2H", err)) return false;
+        }
+        if (n_logits > 0 && I.spec_topk > 0 && I.spec_topk <= 64 && n_logits <= 64 && I.spec_top_ids && I.spec_top_vals) {
+            k_topk_rows_64<<<n_logits, 256, 0, s>>>(I.lg, c.V, I.spec_topk, I.d_topk_ids, I.d_topk_vals);
+            const size_t cnt = static_cast<size_t>(n_logits) * static_cast<size_t>(I.spec_topk);
+            if (!cu_ok(cudaMemcpyAsync(I.spec_top_ids, I.d_topk_ids, cnt * sizeof(int), cudaMemcpyDeviceToHost, s), "topk ids D2H", err) ||
+                !cu_ok(cudaMemcpyAsync(I.spec_top_vals, I.d_topk_vals, cnt * sizeof(float), cudaMemcpyDeviceToHost, s), "topk vals D2H", err)) return false;
         }
         if (!cu_ok(cudaStreamSynchronize(s), "forward", err)) return false;
         I.graph_ready = true;
@@ -1269,6 +1276,35 @@ bool Q4Engine::spec_launch(const int* ids, int N, std::string& err, bool sample)
 bool Q4Engine::spec_logits(float* host, int N, std::string& err) {
     Impl& I = *p_;
     return cu_ok(cudaMemcpyAsync(host, I.lg, static_cast<size_t>(N) * m_->cfg.V * sizeof(float), cudaMemcpyDeviceToHost, I.s), "window logits D2H", err) && cu_ok(cudaStreamSynchronize(I.s), "window logits", err);
+}
+
+bool Q4Engine::spec_topk(int N, int K, int* host_ids, float* host_vals, std::string& err) {
+    Impl& I = *p_;
+    if (N < 1 || N > 64 || K < 1 || K > 64 || !host_ids || !host_vals || !I.d_topk_ids || !I.d_topk_vals) {
+        err = "spec_topk: invalid arguments";
+        return false;
+    }
+    k_topk_rows_64<<<N, 256, 0, I.s>>>(I.lg, m_->cfg.V, K, I.d_topk_ids, I.d_topk_vals);
+    const size_t cnt = static_cast<size_t>(N) * static_cast<size_t>(K);
+    return cu_ok(cudaMemcpyAsync(host_ids, I.d_topk_ids, cnt * sizeof(int), cudaMemcpyDeviceToHost, I.s), "window topk ids D2H", err) &&
+           cu_ok(cudaMemcpyAsync(host_vals, I.d_topk_vals, cnt * sizeof(float), cudaMemcpyDeviceToHost, I.s), "window topk vals D2H", err) &&
+           cu_ok(cudaStreamSynchronize(I.s), "window topk", err);
+}
+
+bool Q4Engine::forward_topk(const int* ids, int N, int K, int* top_ids, float* top_vals, std::string& err) {
+    Impl& I = *p_;
+    if (N < 1 || N > 64 || K < 1 || K > 64 || !top_ids || !top_vals) {
+        err = "forward_topk: invalid arguments";
+        return false;
+    }
+    I.spec_topk = K;
+    I.spec_top_ids = top_ids;
+    I.spec_top_vals = top_vals;
+    const bool ok = forward(ids, N, N, nullptr, err, nullptr);
+    I.spec_topk = 0;
+    I.spec_top_ids = nullptr;
+    I.spec_top_vals = nullptr;
+    return ok;
 }
 
 // the commit of a sampling window with the host's accepted count: d_keep and the token that follows the kept rows (the drafter's refresh reads it from the argmax slots) go in
