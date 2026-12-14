@@ -659,6 +659,7 @@ struct Q4Mtp::Impl {
     bool use_q8_trunk = false;   // Blackwell Q8_G64 trunk (bw::mtp_q8_on): the matrices then live in MtpMat::bw
     gpu::BwMtpShortlistQ4 shortlist_q4;
     int shortlist_q4_rows = 0;
+    bool shortlist_has_cjk = false;
     gpu::BwVheadScratch vhead_sc;
     float* gamma = nullptr;     // q_g | k_g | ixq_g | ixk_g (1 + w)
     AttnWeights aw;
@@ -782,6 +783,7 @@ bool Q4Mtp::load(const Q4File& f, int device, std::string& err) {
     I.c = f.cfg();
     I.device = device;
     I.halo = halo_q4_mode(device);
+    I.use_q8_trunk = !I.halo && bw::mtp_q8_on(device);
     I.mtp_bits = 32;
     if (I.halo) {
         const int req = halo_q4_env_sub_int("STRATA_HALO_Q4_MTP_BITS", 8);
@@ -1069,6 +1071,7 @@ void Q4Mtp::destroy() {
     for (int& v : I.gstate_round_t) v = 0;
     gpu::bw_mtp_free_shortlist_q4(I.shortlist_q4);
     I.shortlist_q4_rows = 0;
+    I.shortlist_has_cjk = false;
     gpu::bw_vhead_scratch_free(I.vhead_sc);
     if (I.d_Rtail) { cudaFree(I.d_Rtail); I.d_Rtail = nullptr; }
     I.tail = 0;
@@ -1213,7 +1216,7 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
                 gpu::argmax_rows_q4(lg, 1, screen_rows, d_screen_idx, 2048, s);
                 gather_token_kernel<<<1, 32, 0, s>>>(d_screen_ids, d_screen_idx, d_tok_out);
             }
-        } else if (shortlist_q4.valid() && ((head_rows > 0 && head_rows == shortlist_q4_rows) || (head_rows == 0 && (shortlist_q4_rows == c.V || shortlist_q4.id_map != nullptr)))) {
+        } else if (shortlist_q4.valid() && (shortlist_has_cjk || (head_rows > 0 && head_rows == shortlist_q4_rows) || (head_rows == 0 && (shortlist_q4_rows == c.V || shortlist_q4.id_map != nullptr)))) {
             // Blackwell GPU-quantized Q4_G64 draft head:
             //   - BPE-frequency + special-token shortlist (49,472 rows = ~51 MiB, ~16x less BW than S8_K, fits 16 GB GPUs, 100% lossless greedy verify)
             //   - Or full 248,320 vocab (258 MiB) / explicit --mtp-vocab prefix shortlist.
@@ -1315,6 +1318,18 @@ void Q4Mtp::set_head_rows(int n) {
     p_->head_rows = n;
     p_->build_head_q4(n);
 }
+int Q4Mtp::head_rows() const { return p_ ? p_->head_rows : 0; }
+int Q4Mtp::draft_vocab_cap() const {
+    if (!p_) return 0;
+    const Impl& I = *p_;
+    if (I.use_screen && I.screen_rows > 0) return I.c.V;
+    if (I.shortlist_q4.valid()) {
+        if (I.shortlist_has_cjk) return I.c.V;
+        return I.shortlist_q4.id_map ? 49152 : I.shortlist_q4.rows;
+    }
+    if (I.head_rows > 0 && I.head_rows < I.c.V) return I.head_rows;
+    return I.c.V;
+}
 void Q4Mtp::set_need_conf(bool on) { p_->need_conf = on; }
 
 bool Q4Mtp::load_screen(const Q4File& f, std::string& err) {
@@ -1366,26 +1381,43 @@ bool Q4Mtp::spec_init(int K, std::string& err) {
     //     = 49,472 rows (~51.4 MiB, ~16x less BW than S8_K, fits 16 GB GPUs, 100% lossless greedy verification against full 248K target!).
     //   - Override STRATA_BW_Q4_MTP_BPE=0: full 248,320 vocab (~258 MiB, 3.6x faster than S8_K).
     //   - Explicit --mtp-vocab N: prefix N rows.
-    if (bw::mtp_q8_on(I.device) && !I.use_screen && I.tgt && I.tgt->head.p && I.tgt->head.code == 8) {
-        const bool use_bpe = (I.head_rows == 0) && bw::mtp_bpe_on(I.device) && (I.c.V == 248320);
-        const int want_rows = use_bpe ? (49152 + 40 + 280) : ((I.head_rows > 0 && I.head_rows < I.c.V) ? I.head_rows : I.c.V);
-        if (I.shortlist_q4_rows != want_rows || ((I.shortlist_q4.id_map != nullptr) != use_bpe)) {
+    if (bw::mtp_q8_on(I.device) && !I.use_screen && I.tgt && (I.tgt->head.p || (I.tgt->head.qp && I.tgt->head.ep)) && I.tgt->head.code == 8) {
+        const int cn_rows_req = [] {
+            const char* e = std::getenv("STRATA_Q4_MTP_CN_ROWS");
+            if (!e || !e[0]) return 0;
+            const int v = std::atoi(e);
+            return v > 0 ? std::min(v, 55914) : 0;   // [95726 .. 151639] covers all 52,267 Qwen4 CJK tokens
+        }();
+        const bool use_cn_bilingual = (cn_rows_req > 0) && (I.c.V == 248320);
+        const bool use_bpe = !use_cn_bilingual && (I.head_rows == 0) && bw::mtp_bpe_on(I.device) && (I.c.V == 248320);
+        const bool use_id_map = use_cn_bilingual || use_bpe;
+        const int want_rows = use_cn_bilingual
+            ? (49152 + cn_rows_req + 40 + 280)
+            : (use_bpe ? (49152 + 40 + 280) : ((I.head_rows > 0 && I.head_rows < I.c.V) ? I.head_rows : I.c.V));
+        if (I.shortlist_q4_rows != want_rows || ((I.shortlist_q4.id_map != nullptr) != use_id_map) || (I.shortlist_has_cjk != use_cn_bilingual)) {
             size_t freeb = 0, totalb = 0;
             const uint64_t need = static_cast<uint64_t>(want_rows) * static_cast<uint64_t>(I.tgt->head.cols) * 17ull / 32ull +
-                                  (use_bpe ? static_cast<uint64_t>(want_rows) * 4ull : 0ull);
-            const uint64_t headroom = use_bpe ? (128ull << 20) : (384ull << 20);
+                                  (use_id_map ? static_cast<uint64_t>(want_rows) * 4ull : 0ull);
+            const uint64_t headroom = use_id_map ? (128ull << 20) : (384ull << 20);
             if (cudaMemGetInfo(&freeb, &totalb) == cudaSuccess && freeb > need + headroom) {
                 std::string serr;
                 std::vector<int32_t> id_vec;
-                if (use_bpe) {
+                if (use_id_map) {
                     id_vec.reserve(want_rows);
                     for (int id = 0; id < 49152; ++id) id_vec.push_back(id);
+                    if (use_cn_bilingual) {
+                        for (int id = 95726; id < 95726 + cn_rows_req; ++id) id_vec.push_back(id);
+                    }
                     for (int id = 151640; id < 151680; ++id) id_vec.push_back(id);
                     for (int id = 248040; id < 248320; ++id) id_vec.push_back(id);
                 }
-                const int32_t* id_ptr = use_bpe ? id_vec.data() : nullptr;
-                if (gpu::bw_mtp_build_shortlist_q4(I.tgt->head.p, want_rows, I.tgt->head.cols, I.shortlist_q4, I.s, serr, id_ptr)) {
+                const int32_t* id_ptr = use_id_map ? id_vec.data() : nullptr;
+                const bool built = I.tgt->head.p
+                    ? gpu::bw_mtp_build_shortlist_q4(I.tgt->head.p, want_rows, I.tgt->head.cols, I.shortlist_q4, I.s, serr, id_ptr)
+                    : gpu::bw_mtp_build_shortlist_q4_qp(I.tgt->head.qp, I.tgt->head.ep, want_rows, I.tgt->head.cols, I.shortlist_q4, I.s, serr, id_ptr);
+                if (built) {
                     I.shortlist_q4_rows = want_rows;
+                    I.shortlist_has_cjk = use_cn_bilingual;
                     cudaStreamSynchronize(I.s);
                 }
             }
@@ -1742,17 +1774,65 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                           (eng_.host_experts() > 0 || std::getenv("STRATA_Q4_DYN_DRAFT_K") != nullptr) && K >= 2;
     specmoeoff::DynDraftKController dyn_k(/*is_block_drafter=*/false);
     if (dyn_k_on) dyn_k.reset(K);
-    const int maxN = host_src ? std::max(K + 1, lk_.max_t) : ((gpu_suf.d_ring || halo_pld_ != nullptr) ? std::max(K + 1, 16) : K + 1);
-    static const bool gpu_sample_on = strata::core::q4_arch_flag("STRATA_Q4_SPEC_GPU");
+    static const bool adaptive_env = [] {
+        const char* e = std::getenv("STRATA_Q4_MTP_ADAPTIVE");
+        return !(e && e[0] == '0');
+    }();
+    static const bool suffix_env = [] {
+        const char* e = std::getenv("STRATA_Q4_MTP_SUFFIX");
+        return !(e && e[0] == '0');
+    }();
+    const bool adaptive_on = adaptive_env && use_graph && !host_src && !gpu_suf.d_ring && !halo_pld_on;
+    const bool gated_suffix_on = suffix_env && use_graph && !host_src && !gpu_suf.d_ring && !halo_pld_on;
+    auto find_suffix_draft = [](const std::vector<int>& h, int max_k, int min_ng, int* out_dr, int& out_ng) -> int {
+        const int n = static_cast<int>(h.size());
+        if (n < 12 || max_k < 5) return 0;
+        const int scan_lo = std::max(0, n - 16384);
+        const int last_tok = h[n - 1];
+        for (int ng = 8; ng >= min_ng; --ng) {
+            if (n < ng + 5) continue;
+            for (int p = n - 2; p >= scan_lo + ng - 1; --p) {
+                if (h[p] != last_tok) continue;
+                bool ok = true;
+                for (int j = 1; j < ng; ++j) {
+                    if (h[p - j] != h[n - 1 - j]) { ok = false; break; }
+                }
+                if (ok) {
+                    const int avail = std::min(max_k, (n - 1) - p);
+                    if (avail >= 5) {
+                        for (int j = 0; j < avail; ++j) out_dr[j] = h[p + 1 + j];
+                        out_ng = ng;
+                        return avail;
+                    }
+                }
+            }
+        }
+        return 0;
+    };
+    const int vocab_cap = mtp_.draft_vocab_cap() > 0 ? mtp_.draft_vocab_cap() : V;
+    const int maxN = host_src ? std::max(K + 1, lk_.max_t)
+                              : ((gpu_suf.d_ring || halo_pld_ != nullptr) ? std::max(K + 1, 16)
+                                                                         : (gated_suffix_on ? std::max(K + 1, 10) : K + 1));
+    const bool gpu_sample_on = strata::core::q4_arch_env_set("STRATA_Q4_SPEC_GPU")
+                                   ? strata::core::q4_arch_flag("STRATA_Q4_SPEC_GPU")
+                                   : (strata::core::q4_arch_enabled() || bw::enabled(eng_.opt.device));
     const bool use_gpu_sample = use_graph && sampled && !force_host && gpu_sample_on && maxN <= gpu::SpecGpuSamplerWs::kMaxN;
-    int win[16], rep[40];
-    std::vector<float> win_lg, copy;
+    int win[16], rep[40], sdr[16];
+    std::vector<float> win_lg, copy, plain_lg;
     std::vector<int> scratch, hist;
     std::vector<gpu::SpecPenEntry> pen_host;
     gpu::SpecGpuSamplerWs gpu_ws;
     struct WsGuard { gpu::SpecGpuSamplerWs& w; ~WsGuard() { w.release(); } } ws_guard{gpu_ws};
     if (sampled && !use_gpu_sample) win_lg.resize(static_cast<size_t>(maxN) * V);
     Dist dist;
+    double acc_ema = 1.4;
+    int low_streak = 0;
+    int oov_streak = 0;
+    int plain_left = 0;
+    int plain_budget = 24;
+    int ascii_streak = 0;
+    bool just_probed = false;
+    int suffix_cool = 0;
     if (host_src) hd_->rebuild(seq);
     auto win_cap_ok = [&](int wn) { return use_graph ? eng_.window_ok(wn) : eng_.eager_spec_ok(wn); };
     if (halo_pld_on) {
@@ -1761,12 +1841,85 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
     }
     while (made < limit) {
         if (cancelled && cancelled()) { gpu_suf.destroy(); end = DecodeEnd::Cancel; return true; }
-        if (eng_.pos() + K + 1 > eng_.opt.max_ctx || limit - made < K + 1) { gpu_suf.destroy(); end = DecodeEnd::NeedPlain; return true; }   // no room, or a window could produce tokens beyond the limit (they would be fed for nothing)
+        bool from_gated_suffix = false;
+        int gated_k = 0;
+        if (gated_suffix_on && suffix_cool == 0) {
+            const bool suffix_eligible = sampled || plain_left > 0 || oov_streak >= 1 || acc_ema < 1.00;
+            if (suffix_eligible) {
+                const int room_k = std::min(9, std::min(eng_.opt.max_ctx - eng_.pos() - 1, limit - made - 1));
+                if (room_k >= 5) {
+                    const int min_ng = (plain_left > 0 || acc_ema < 1.1) ? 5 : 6;
+                    int matched_ng = 0;
+                    const int avail = find_suffix_draft(seq, room_k, min_ng, sdr, matched_ng);
+                    if (avail >= 9 && matched_ng >= 7 && eng_.window_ok(10)) { gated_k = 9; from_gated_suffix = true; }
+                    else if (avail >= 5 && eng_.window_ok(6)) { gated_k = 5; from_gated_suffix = true; }
+                }
+            }
+        }
+        if (!from_gated_suffix && adaptive_on && plain_left > 0) {
+            if (eng_.pos() + 1 > eng_.opt.max_ctx) { gpu_suf.destroy(); end = DecodeEnd::NeedPlain; return true; }
+            int nxt = -1;
+            if (!sampled) {
+                if (!eng_.forward(&seq.back(), 1, 1, nullptr, err, &nxt)) { gpu_suf.destroy(); return false; }
+            } else if (use_gpu_sample) {
+                if (!eng_.forward(&seq.back(), 1, 1, nullptr, err, nullptr)) { gpu_suf.destroy(); return false; }
+                double u_rand[32] = {};
+                std::uniform_real_distribution<double> udist(0.0, 1.0);
+                u_rand[gpu::SpecGpuSamplerWs::kMaxN] = udist(rng);
+                const int cur_tok = seq.back();
+                if (!gpu::spec_sample_window_gpu(gpu_ws, eng_.logits_dev(), V, 1, &cur_tok,
+                                                 sp.temperature, sp.top_k, sp.top_p, sp.min_p,
+                                                 sp.has_penalty(), sp.pen_repeat, sp.pen_freq, sp.pen_present, sp.pen_last_n, sp.pen_from,
+                                                 seq, scratch, pen_host, u_rand, eng_.keep_dev(), eng_.argmax_dev(), eng_.stream())) {
+                    err = "spec_sample_window_gpu(N=1) failed";
+                    gpu_suf.destroy();
+                    return false;
+                }
+                if (!cu_ok(cudaMemcpyAsync(&nxt, eng_.argmax_dev(), sizeof(int), cudaMemcpyDeviceToHost, eng_.stream()), "plain sample D2H", err) ||
+                    !cu_ok(cudaStreamSynchronize(eng_.stream()), "plain sample sync", err)) {
+                    gpu_suf.destroy();
+                    return false;
+                }
+            } else {
+                if (!eng_.forward(&seq.back(), 1, 1, &plain_lg, err)) { gpu_suf.destroy(); return false; }
+                make_dist(plain_lg.data(), V, sp, seq, copy, scratch, dist);
+                nxt = dist.draw(rng);
+            }
+            seq.push_back(nxt);
+            ++made;
+            if (st) st->tokens += 1;
+            if (!emit(nxt)) { gpu_suf.destroy(); end = DecodeEnd::Stopped; return true; }
+            if (made >= limit) break;
+            if (suffix_cool > 0) --suffix_cool;
+            // Qwen4 vocab has 0 CJK below 95726; all tokens < vocab_cap are MTP-draftable non-CJK,
+            // while rare ASCII/Python identifiers in [vocab_cap, 95725] do not reset the streak. Only CJK (>= 95726) resets it.
+            if (nxt >= 0 && nxt < vocab_cap) {
+                if (++ascii_streak >= 8) plain_left = 1;
+            } else if (nxt >= 95726) {
+                ascii_streak = 0;
+            }
+            if (--plain_left == 0) {
+                if (eng_.pos() + K + 1 <= eng_.opt.max_ctx && limit - made >= K + 1) {
+                    int d1 = 0;
+                    if (!mtp_.step(eng_.streams_dev(), &nxt, 1, eng_.pos() - 1, &d1, err)) { gpu_suf.destroy(); return false; }
+                    mtp_pos_ = eng_.pos();
+                    if (!mtp_.spec_prime(eng_.pos(), d1, dr_, err)) { gpu_suf.destroy(); return false; }
+                    for (int j = 0; j < K; ++j) dconf_[j] = 1.0f;
+                    just_probed = true;
+                }
+            }
+            continue;
+        }
+        if (!from_gated_suffix && (eng_.pos() + K + 1 > eng_.opt.max_ctx || limit - made < K + 1)) { gpu_suf.destroy(); end = DecodeEnd::NeedPlain; return true; }   // no room, or a window could produce tokens beyond the limit (they would be fed for nothing)
         const auto t0 = clk::now();
         win[0] = seq.back();   // the pending token: emitted and counted, not yet fed
         int N = K + 1, src = kSrcMtp;
         const int room = std::min<int>(std::min<int>(maxN, limit - made), eng_.opt.max_ctx - eng_.pos());   // the widest window that cannot overrun the token limit or the context
-        if (host_src) {
+        if (from_gated_suffix) {
+            N = gated_k + 1;
+            src = kSrcLookup;
+            for (int j = 0; j < gated_k; ++j) win[1 + j] = sdr[j];
+        } else if (host_src) {
             hd_->sync(seq);
             int tmp[16], match = 0, s2 = kSrcMtp;
             const int nd = room >= 2 ? hd_->propose(room - 1, tmp, &s2, &match) : 0;
@@ -1976,6 +2129,51 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                 if (!emit(produced[i])) stop = true;
             }
         if (stop) { gpu_suf.destroy(); end = DecodeEnd::Stopped; return true; }
+        if (from_gated_suffix) {
+            suffix_cool = (keep <= 2) ? 4 : 0;
+        } else {
+            if (suffix_cool > 0) --suffix_cool;
+            if (adaptive_on && src == kSrcMtp && made < limit) {
+                const int acc = keep - 1;
+                acc_ema = 0.65 * acc_ema + 0.35 * static_cast<double>(acc);
+                const bool cjk_oov_miss = (keep == 1 && next_tok >= vocab_cap && next_tok >= 95726);
+                if (just_probed) {
+                    just_probed = false;
+                    if (keep == 1) {
+                        plain_budget = std::min(64, plain_budget * 2);
+                        plain_left = plain_budget;
+                        low_streak = 0;
+                        oov_streak = 0;
+                        ascii_streak = 0;
+                    } else if (keep >= K + 1) {
+                        plain_budget = 24;
+                        acc_ema = 1.4;
+                        low_streak = 0;
+                        oov_streak = 0;
+                    } else if (next_tok >= 95726) {
+                        acc_ema = std::min(acc_ema, 0.70);
+                        low_streak = 3;
+                        oov_streak = 1;
+                    } else {
+                        plain_budget = 24;
+                        acc_ema = std::max(acc_ema, 0.95);
+                        low_streak = 1;
+                        oov_streak = 0;
+                    }
+                } else {
+                    if (cjk_oov_miss) ++oov_streak;
+                    else oov_streak = 0;
+                    if (acc_ema < 0.72) ++low_streak;
+                    else low_streak = 0;
+                    if (oov_streak >= 3 || low_streak >= 4) {
+                        plain_left = plain_budget;
+                        low_streak = 0;
+                        oov_streak = 0;
+                        ascii_streak = 0;
+                    }
+                }
+            }
+        }
     }
     gpu_suf.destroy();
     return true;

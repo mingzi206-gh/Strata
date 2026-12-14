@@ -156,6 +156,44 @@ k_bw_s8k_to_q4g64(const uint8_t* __restrict__ s8k, const int32_t* __restrict__ i
     }
 }
 
+// Same Q4_G64 shortlist quantizer from stream-packed S8_K (qp [V][K], ep [V][K/64]) when wire head.p was freed.
+__global__ void __launch_bounds__(64)
+k_bw_qp_to_q4g64(const int8_t* __restrict__ qp, const float* __restrict__ ep, const int32_t* __restrict__ id_map,
+                 int head_rows, int K,
+                 uint8_t* __restrict__ q4_out, uint16_t* __restrict__ sc_out) {
+    const int row = static_cast<int>(blockIdx.x);
+    const int g   = static_cast<int>(blockIdx.y);
+    const int tid = threadIdx.x;  // 0..63
+    if (row >= head_rows) return;
+    const int src_row = id_map ? id_map[row] : row;
+
+    const int ngr = K >> 6;
+    const float eff = ep[static_cast<size_t>(src_row) * ngr + g];
+    const int8_t qi = qp[static_cast<size_t>(src_row) * K + static_cast<size_t>(g) * 64 + tid];
+    const float w = static_cast<float>(qi) * eff;
+
+    __shared__ float sm_w[64];
+    __shared__ float sm_max[2];
+    sm_w[tid] = w;
+    float am = fabsf(w);
+#pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, off));
+    if ((tid & 31) == 0) sm_max[tid >> 5] = am;
+    __syncthreads();
+
+    const float max_abs = fmaxf(sm_max[0], sm_max[1]);
+    const float scale = (max_abs > 0.0f) ? (max_abs / 7.5f) : 0.0f;
+    const uint16_t sc_half = __half_as_ushort(__float2half_rn(scale * 0.5f));
+    if (tid == 0) sc_out[static_cast<size_t>(row) * ngr + g] = sc_half;
+    const float inv = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+
+    if (tid < 32) {
+        const int q0 = max(0, min(15, static_cast<int>(rintf(sm_w[tid * 2 + 0] * inv + 7.5f))));
+        const int q1 = max(0, min(15, static_cast<int>(rintf(sm_w[tid * 2 + 1] * inv + 7.5f))));
+        q4_out[(static_cast<size_t>(row) * ngr + g) * 32 + tid] = static_cast<uint8_t>(q0 | (q1 << 4));
+    }
+}
+
 // Fast Q4_G64 shortlist head GEMV (N == 1):
 // Grid: ceil(rows / 4), Block: 128 (4 warps, 1 warp per output row).
 // Each warp quantizes x into Q8_G64 in SMEM ONCE per block (for K <= 4096: 4096 B + 256 B scales!),
@@ -376,6 +414,38 @@ bool bw_mtp_build_shortlist_q4(const uint8_t* head_s8k, int head_rows, int cols,
     }
     k_bw_s8k_to_q4g64<<<dim3(static_cast<unsigned>(head_rows), static_cast<unsigned>(cols / 64)), 64, 0, s>>>(
         head_s8k, out.id_map, head_rows, cols, out.q4, out.sc);
+    return true;
+}
+
+bool bw_mtp_build_shortlist_q4_qp(const int8_t* head_qp, const float* head_ep, int head_rows, int cols, BwMtpShortlistQ4& out, cudaStream_t s, std::string& err, const int32_t* h_id_map) {
+    bw_mtp_free_shortlist_q4(out);
+    if (!head_qp || !head_ep || head_rows <= 0 || (cols & 255) != 0) return false;
+    const size_t q4_b = (static_cast<size_t>(head_rows) * (cols / 2) + 255) & ~size_t(255);
+    const size_t sc_b = (static_cast<size_t>(head_rows) * (cols / 64) * 2 + 255) & ~size_t(255);
+    const size_t id_b = h_id_map ? ((static_cast<size_t>(head_rows) * sizeof(int32_t) + 255) & ~size_t(255)) : 0;
+    const size_t idx_b = h_id_map ? 256 : 0;
+    uint8_t* buf = nullptr;
+    if (cudaMalloc(&buf, q4_b + sc_b + id_b + idx_b) != cudaSuccess) {
+        (void)cudaGetLastError();
+        err = "bw_mtp_build_shortlist_q4_qp: cudaMalloc failed";
+        return false;
+    }
+    out.q4 = buf;
+    out.sc = reinterpret_cast<uint16_t*>(buf + q4_b);
+    out.id_map = h_id_map ? reinterpret_cast<int32_t*>(buf + q4_b + sc_b) : nullptr;
+    out.d_idx = h_id_map ? reinterpret_cast<int32_t*>(buf + q4_b + sc_b + id_b) : nullptr;
+    out.rows = head_rows;
+    out.cols = cols;
+    out.bytes = q4_b + sc_b + id_b + idx_b;
+    if (h_id_map) {
+        if (cudaMemcpyAsync(out.id_map, h_id_map, static_cast<size_t>(head_rows) * sizeof(int32_t), cudaMemcpyHostToDevice, s) != cudaSuccess) {
+            bw_mtp_free_shortlist_q4(out);
+            err = "bw_mtp_build_shortlist_q4_qp: id_map H2D failed";
+            return false;
+        }
+    }
+    k_bw_qp_to_q4g64<<<dim3(static_cast<unsigned>(head_rows), static_cast<unsigned>(cols / 64)), 64, 0, s>>>(
+        head_qp, head_ep, out.id_map, head_rows, cols, out.q4, out.sc);
     return true;
 }
 

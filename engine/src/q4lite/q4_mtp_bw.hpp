@@ -51,6 +51,8 @@ void bw_mtp_gemv_q8(const BwMtpQ8Mat& w, const float* x, int N, float* out, cuda
 // When `h_id_map != nullptr`, gathers the `head_rows` specified vocab IDs; otherwise uses 0..head_rows-1.
 // Works directly from wire S8_K (`head_s8k`) EVEN WHEN `head.qp == nullptr` (RTX 5090 / 5080 / 5070 Ti)!
 bool bw_mtp_build_shortlist_q4(const uint8_t* head_s8k, int head_rows, int cols, BwMtpShortlistQ4& out, cudaStream_t s, std::string& err, const int32_t* h_id_map = nullptr);
+// Same Q4_G64 shortlist builder from stream-packed S8_K (qp, ep) when STRATA_Q4_PACK_S8 drops wire head.p.
+bool bw_mtp_build_shortlist_q4_qp(const int8_t* head_qp, const float* head_ep, int head_rows, int cols, BwMtpShortlistQ4& out, cudaStream_t s, std::string& err, const int32_t* h_id_map = nullptr);
 void bw_mtp_free_shortlist_q4(BwMtpShortlistQ4& sl);
 
 // Fast Q4_G64 shortlist head GEMV for N == 1 (MTP draft step): out_logits[rows] = x[cols] @ W_q4^T.
