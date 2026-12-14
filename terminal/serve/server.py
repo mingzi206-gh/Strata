@@ -6725,7 +6725,7 @@ class Service:
                         gen = self.engine.generate(prompt, max_new - n, pass_sampling, cancel, embeddings=emb) if emb \
                             else self.engine.generate(prompt, max_new - n, pass_sampling, cancel)
                         recover_prompt = None
-                        seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
+                        seg, wrap, loop_wrap, leaving = [], False, False, False   # this pass's tokens; budget/loop wrap; closed
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
                         opens = False                   # the thinking is over: write the forced call's opening
                         try:
@@ -6796,6 +6796,10 @@ class Service:
                                     if repeat_coverage >= LOOP_COVERAGE:
                                         if self.reasoning_loop_recovery == "stop":
                                             looped = True        # #728: end the reply here, as for a repeated token
+                                            break
+                                        if self.reasoning_loop_recovery == "wrap":
+                                            loop_wrap = True
+                                            wrap = True
                                             break
                                         if not emb:              # "recover": not for a request with pictures
                                             recover_prompt = focused_recovery_prompt(self.tok, ids, raw_ids)
@@ -7024,9 +7028,20 @@ class Service:
                         if max_new - n - len(extra) < 1:
                             break                       # no room left to answer: "length", as without a budget
                         if wrap:
-                            print(f"[strata] thinking budget reached ({reached} tokens): wrapping up the thinking"
-                                  + (" (a thinking turn the model opened again: the answer is opened too)" if opener else ""),
-                                  flush=True)
+                            if loop_wrap:
+                                recovery_count += 1
+                                with self.status_lock:
+                                    st["reasoning_recoveries"] = recovery_count
+                                if trace is not None:
+                                    trace["reasoning_recoveries"] = recovery_count
+                                    trace["reasoning_repeat_coverage"] = round(repeat_coverage, 3)
+                                print(f"[strata] repeated reasoning detected at {n} tokens "
+                                      f"(coverage={repeat_coverage:.3f}); closing thinking and continuing to answer "
+                                      "(reasoning_loop_recovery=\"wrap\")", flush=True)
+                            else:
+                                print(f"[strata] thinking budget reached ({reached} tokens): wrapping up the thinking"
+                                      + (" (a thinking turn the model opened again: the answer is opened too)" if opener else ""),
+                                      flush=True)
                         for t in extra:
                             n += 1
                             raw_ids.append(t)
@@ -10459,11 +10474,11 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if budget:
             print(f"[strata] thinking budget: {budget} tokens (reasoning_budget_tokens; a request can set its own)",
                   flush=True)
-    recovery = cfg.get("reasoning_loop_recovery", False)   # #728: false (default) | "stop" | "recover" (true)
+    recovery = cfg.get("reasoning_loop_recovery", False)   # #728: false (default) | "stop" | "recover" (true) | "wrap"
     if recovery is True:
         recovery = "recover"
-    if recovery is not False and recovery not in ("stop", "recover"):
-        raise SystemExit("[strata] config \"reasoning_loop_recovery\" must be false, \"stop\" or \"recover\", "
+    if recovery is not False and recovery not in ("stop", "recover", "wrap"):
+        raise SystemExit("[strata] config \"reasoning_loop_recovery\" must be false, \"stop\", \"recover\" or \"wrap\", "
                          f"not {recovery!r}")
     svc.reasoning_loop_recovery = recovery
     svc.gpu_index = monitored_gpu(gpu_list(cfg), env if a.engine == "strata" else None, cfg.get("backend"))   # the card the engine runs on (#51, #4640)

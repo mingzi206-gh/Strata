@@ -68,7 +68,7 @@ public:
     // residuals of the kept rows (device `keep`), the draft steps 2..K, and does the ONE host sync of the round: rep[0] = keep, rep[1 + i] = the target's token of window
     // row i, rep[5 + j] = draft j + 1 of the next window.
     bool spec_init(int K, std::string& err);
-    bool spec_prime(int pn, int d1, int* drafts, std::string& err);
+    bool spec_prime(int pn, int d1, int* drafts, std::string& err, float* confs = nullptr);
     bool spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std::string& err);
     void set_graphs(bool on);
     bool load_screen(const Q4File& target, std::string& err);   // draft over the 65536 token ids of the target file's Section 2 screen head (S4_K)

@@ -140,7 +140,8 @@ KEEP_CKPT_KEY = "_strata_keep_ckpt"     # Inkling: a later pass of one request -
 
 # #728: opt-in handling of reasoning that repeats whole passages (which the single-token guard above cannot see).
 # "reasoning_loop_recovery": "stop" ends the reply there; "recover" (or true) goes on from the same output with the
-# low-effort instruction in place of the xhigh one.  Both off by default.
+# low-effort instruction in place of the xhigh one; "wrap" closes thinking cleanly with REASONING_WRAP_UP on any
+# effort level and continues into the final answer while preserving KV prefix cache.  Off by default.
 HIGH_EFFORT = EFFORT_TEXT["xhigh"]
 
 
@@ -150,7 +151,7 @@ LOW_EFFORT = EFFORT_TEXT["low"]
 LOOP_CHECK_EVERY = 512           # output tokens between two looks at the reasoning (at a clean parser boundary)
 
 
-LOOP_COVERAGE = 0.25             # the share of the last 2,000 words inside 12-word passages seen three times
+LOOP_COVERAGE = 0.25             # the share of the last 2,000 units inside 12-unit passages seen three times
 
 
 LOOP_HISTORY_WORDS = 30000       # how far back the passages are counted (bounds the cost of a look)
@@ -162,10 +163,17 @@ LOOP_TAIL_CHARS = 2048           # chars at the end of the reasoning also checke
 LOOP_TAIL_PERIOD = 64            # a period at most this long in that tail reads as a fully repeated window
 
 
-def reasoning_repeat_coverage(text):
-    """Coverage of recent words by 12-word passages seen at least three times.
+# Tokenize each CJK ideograph individually so spaceless Chinese/Japanese reasoning loops are counted at character
+# granularity instead of collapsing an entire clause into a single \w+ token, while keeping Latin/digit words unchanged.
+_LOOP_TOKEN_RE = re.compile(
+    r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]|[^\W\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+|[^\w\s]"
+)
 
-    Only reasoning is supplied. The history (the last LOOP_HISTORY_WORDS words) detects repeated verification passes
+
+def reasoning_repeat_coverage(text):
+    """Coverage of recent words/CJK chars by 12-unit passages seen at least three times.
+
+    Only reasoning is supplied. The history (the last LOOP_HISTORY_WORDS units) detects repeated verification passes
     separated by long code drafts; the recent window excludes old repetitions.  #1753: a loop can also be one long
     word (a 24k-digit string cycling an 11-digit pattern): the word split makes it a single word and no word count
     grows, and #606's token run never grows either (the tokenizer has no multi-digit tokens), so before the word
@@ -175,7 +183,7 @@ def reasoning_repeat_coverage(text):
     tail = text[-LOOP_TAIL_CHARS:].lower()
     if len(tail) == LOOP_TAIL_CHARS and any(tail[p:] == tail[:-p] for p in range(1, LOOP_TAIL_PERIOD + 1)):
         return 1.0
-    words = re.findall(r"\w+|[^\w\s]", text.lower())[-LOOP_HISTORY_WORDS:]
+    words = _LOOP_TOKEN_RE.findall(text.lower())[-LOOP_HISTORY_WORDS:]
     width, window = 12, 2000
     if len(words) < window:
         return 0.0

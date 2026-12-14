@@ -1431,7 +1431,7 @@ bool Q4Mtp::spec_init(int K, std::string& err) {
 }
 
 // d1 (host) is the first draft of the next window whose first position is pn; chains the draft steps 2..K from the drafter's Rsel.  drafts[0..K-1] out.
-bool Q4Mtp::spec_prime(int pn, int d1, int* drafts, std::string& err) {
+bool Q4Mtp::spec_prime(int pn, int d1, int* drafts, std::string& err, float* confs) {
     Impl& I = *p_;
     cudaStream_t s = I.s;
     const int hp[2] = {pn, d1};
@@ -1444,6 +1444,12 @@ bool Q4Mtp::spec_prime(int pn, int d1, int* drafts, std::string& err) {
     gpu::pack_report(I.d_pn, I.d_pn, I.d_dr, I.d_conf, I.d_report, s);   // (keep / am slots unused here)
     if (!cu_ok(cudaMemcpyAsync(I.h_report, I.d_report, 40 * sizeof(int), cudaMemcpyDeviceToHost, s), "report D2H", err) || !cu_ok(cudaStreamSynchronize(s), "spec_prime", err)) return false;
     for (int j = 0; j < I.K; ++j) drafts[j] = I.h_report[17 + j];
+    if (confs) {
+        for (int j = 0; j < I.K; ++j) std::memcpy(&confs[j], &I.h_report[25 + j], sizeof(float));
+        if (!I.need_conf && !I.halo) {
+            for (int j = 0; j < I.K; ++j) confs[j] = 1.0f;
+        }
+    }
     return true;
 }
 
@@ -1681,6 +1687,30 @@ void spec_accept_sampled_host(const float* win_lg, int N, int V, const int* win,
 
 
 // ------------------------------------------------------------------------------------------------ the decoder (CLI and serve)
+namespace {
+float mtp_conf_tau_env() {
+    static const float v = [] {
+        const char* e = std::getenv("STRATA_Q4_MTP_CONF_TAU");
+        return (e && e[0]) ? std::max(0.0f, static_cast<float>(std::atof(e))) : 0.0f;
+    }();
+    return v;
+}
+float mtp_skip_tau_env() {
+    static const float v = [] {
+        const char* e = std::getenv("STRATA_Q4_MTP_SKIP_TAU");
+        return (e && e[0]) ? std::max(0.0f, static_cast<float>(std::atof(e))) : 0.0f;
+    }();
+    return v;
+}
+bool mtp_stats_env() {
+    static const bool v = [] {
+        const char* e = std::getenv("STRATA_Q4_MTP_STATS");
+        return e && e[0] && e[0] != '0';
+    }();
+    return v;
+}
+}  // namespace
+
 SpecDecoder::SpecDecoder(Q4Engine& e, Q4Mtp& m, int K) : eng_(e), mtp_(m), K_(K) {
     if (eng_.halo_mode() != 0 && halo_q4_env_sub("STRATA_HALO_Q4_PLD", false)) {
         const size_t cap = static_cast<size_t>(std::max<int>(eng_.opt.max_ctx, 8192)) + 4096;
@@ -1717,7 +1747,9 @@ bool SpecDecoder::start(const int* ids, int n, int done, int first_tok, std::str
     if (!mtp_.step(eng_.streams_dev(), nt.data(), n, done, &d1, err)) return false;
     mtp_pos_ = done + n;
     if (!mtp_.spec_init(K_, err)) return false;
-    return mtp_.spec_prime(eng_.pos(), d1, dr_, err);
+    mtp_.set_need_conf(lk_.mtp_tau > 0.0f || mtp_conf_tau_env() > 0.0f || mtp_skip_tau_env() > 0.0f);
+    for (int j = 0; j < 8; ++j) dconf_[j] = 1.0f;
+    return mtp_.spec_prime(eng_.pos(), d1, dr_, err, dconf_);
 }
 
 void SpecDecoder::set_lookup(const LookupCfg& cfg, size_t capacity) {
@@ -1762,7 +1794,31 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
     const bool use_eager = !use_graph && gpu::rdna23_mtp_on(eng_.opt.device) && eng_.eager_spec_ok(K + 1);
     if (!use_graph && !use_eager) { end = DecodeEnd::NeedPlain; return true; }
     const bool host_src = hd_ != nullptr;
-    mtp_.set_need_conf(lk_.mtp_tau > 0.0f);
+    const float conf_tau = lk_.mtp_tau > 0.0f ? lk_.mtp_tau : mtp_conf_tau_env();
+    const float skip_tau = mtp_skip_tau_env();
+    const bool stats_on = mtp_stats_env();
+    mtp_.set_need_conf(conf_tau > 0.0f || skip_tau > 0.0f);
+    struct DynStats {
+        bool on = false;
+        int K = 0;
+        float conf_tau = 0.0f, skip_tau = 0.0f;
+        int mtp_rd = 0, mtp_keep = 0, suf = 0, plain = 0, hskip = 0;
+        double c0_sum = 0.0, hskip_ms = 0.0;
+        int n_cnt[17] = {};
+        double n_ms[17] = {};
+        ~DynStats() {
+            if (!on) return;
+            auto avg_ms = [&](int n) { return n_cnt[n] > 0 ? n_ms[n] / n_cnt[n] : 0.0; };
+            std::fprintf(stderr,
+                         "[mtp-dyn] K=%d conf_tau=%.2f skip_tau=%.2f mtp_rd=%d avg_keep=%.2f avg_c0=%.2f | "
+                         "N2=%d(%.1fms) N3=%d(%.1fms) N4=%d(%.1fms) N5=%d(%.1fms) | suf=%d plain=%d hskip=%d(%.1fms)\n",
+                         K, conf_tau, skip_tau, mtp_rd,
+                         mtp_rd > 0 ? static_cast<double>(mtp_keep) / mtp_rd : 0.0,
+                         mtp_rd > 0 ? c0_sum / mtp_rd : 0.0,
+                         n_cnt[2], avg_ms(2), n_cnt[3], avg_ms(3), n_cnt[4], avg_ms(4), n_cnt[5], avg_ms(5),
+                         suf, plain, hskip, hskip > 0 ? hskip_ms / hskip : 0.0);
+        }
+    } dyn_st{stats_on, K, conf_tau, skip_tau};
     // Blackwell Stage 9: enable BwGpuSuffixIndex for MTP + Suffix hybrid m=12..16 windows when m16n8k32 verify TC is active!
     const bool gpu_suf_on = !host_src && !sampled && bw::tree16_on(eng_.opt.device) && bw::win_tc_on(eng_.opt.device) && eng_.window_ok(12);
     gpu::BwGpuSuffixIndex gpu_suf;
@@ -1770,7 +1826,7 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
         gpu_suf.ingest_host(seq.data(), static_cast<int>(seq.size()), eng_.stream());
     }
     const bool halo_pld_on = !host_src && halo_pld_ != nullptr;
-    const bool dyn_k_on = !host_src && lk_.mtp_tau <= 0.0f && specmoeoff::dyn_draft_k_on() &&
+    const bool dyn_k_on = !host_src && conf_tau <= 0.0f && specmoeoff::dyn_draft_k_on() &&
                           (eng_.host_experts() > 0 || std::getenv("STRATA_Q4_DYN_DRAFT_K") != nullptr) && K >= 2;
     specmoeoff::DynDraftKController dyn_k(/*is_block_drafter=*/false);
     if (dyn_k_on) dyn_k.reset(K);
@@ -1888,6 +1944,7 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
             seq.push_back(nxt);
             ++made;
             if (st) st->tokens += 1;
+            dyn_st.plain += 1;
             if (!emit(nxt)) { gpu_suf.destroy(); end = DecodeEnd::Stopped; return true; }
             if (made >= limit) break;
             if (suffix_cool > 0) --suffix_cool;
@@ -1903,11 +1960,68 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                     int d1 = 0;
                     if (!mtp_.step(eng_.streams_dev(), &nxt, 1, eng_.pos() - 1, &d1, err)) { gpu_suf.destroy(); return false; }
                     mtp_pos_ = eng_.pos();
-                    if (!mtp_.spec_prime(eng_.pos(), d1, dr_, err)) { gpu_suf.destroy(); return false; }
                     for (int j = 0; j < K; ++j) dconf_[j] = 1.0f;
+                    if (!mtp_.spec_prime(eng_.pos(), d1, dr_, err, dconf_)) { gpu_suf.destroy(); return false; }
                     just_probed = true;
                 }
             }
+            continue;
+        }
+        if (!from_gated_suffix && use_graph && !host_src && !gpu_suf.d_ring && !halo_pld_on
+            && skip_tau > 0.0f && dconf_[0] < skip_tau && eng_.pos() + 1 <= eng_.opt.max_ctx) {
+            const auto ts0 = clk::now();
+            int nxt = -1;
+            if (!sampled) {
+                if (!eng_.forward(&seq.back(), 1, 1, nullptr, err, &nxt)) { gpu_suf.destroy(); return false; }
+            } else if (use_gpu_sample) {
+                if (!eng_.forward(&seq.back(), 1, 1, nullptr, err, nullptr)) { gpu_suf.destroy(); return false; }
+                double u_rand[32] = {};
+                std::uniform_real_distribution<double> udist(0.0, 1.0);
+                u_rand[gpu::SpecGpuSamplerWs::kMaxN] = udist(rng);
+                const int cur_tok = seq.back();
+                if (!gpu::spec_sample_window_gpu(gpu_ws, eng_.logits_dev(), V, 1, &cur_tok,
+                                                 sp.temperature, sp.top_k, sp.top_p, sp.min_p,
+                                                 sp.has_penalty(), sp.pen_repeat, sp.pen_freq, sp.pen_present, sp.pen_last_n, sp.pen_from,
+                                                 seq, scratch, pen_host, u_rand, eng_.keep_dev(), eng_.argmax_dev(), eng_.stream())) {
+                    err = "spec_sample_window_gpu(N=1,hskip) failed";
+                    gpu_suf.destroy();
+                    return false;
+                }
+                if (!cu_ok(cudaMemcpyAsync(&nxt, eng_.argmax_dev(), sizeof(int), cudaMemcpyDeviceToHost, eng_.stream()), "hskip sample D2H", err) ||
+                    !cu_ok(cudaStreamSynchronize(eng_.stream()), "hskip sample sync", err)) {
+                    gpu_suf.destroy();
+                    return false;
+                }
+            } else {
+                if (!eng_.forward(&seq.back(), 1, 1, &plain_lg, err)) { gpu_suf.destroy(); return false; }
+                make_dist(plain_lg.data(), V, sp, seq, copy, scratch, dist);
+                nxt = dist.draw(rng);
+            }
+            seq.push_back(nxt);
+            ++made;
+            if (st) st->tokens += 1;
+            if (!emit(nxt)) {
+                dyn_st.hskip += 1;
+                dyn_st.hskip_ms += std::chrono::duration<double, std::milli>(clk::now() - ts0).count();
+                gpu_suf.destroy();
+                end = DecodeEnd::Stopped;
+                return true;
+            }
+            if (made >= limit) {
+                dyn_st.hskip += 1;
+                dyn_st.hskip_ms += std::chrono::duration<double, std::milli>(clk::now() - ts0).count();
+                break;
+            }
+            if (suffix_cool > 0) --suffix_cool;
+            if (eng_.pos() + K + 1 <= eng_.opt.max_ctx && limit - made >= K + 1) {
+                int d1 = 0;
+                if (!mtp_.step(eng_.streams_dev(), &nxt, 1, eng_.pos() - 1, &d1, err)) { gpu_suf.destroy(); return false; }
+                mtp_pos_ = eng_.pos();
+                for (int j = 0; j < K; ++j) dconf_[j] = 1.0f;
+                if (!mtp_.spec_prime(eng_.pos(), d1, dr_, err, dconf_)) { gpu_suf.destroy(); return false; }
+            }
+            dyn_st.hskip += 1;
+            dyn_st.hskip_ms += std::chrono::duration<double, std::milli>(clk::now() - ts0).count();
             continue;
         }
         if (!from_gated_suffix && (eng_.pos() + K + 1 > eng_.opt.max_ctx || limit - made < K + 1)) { gpu_suf.destroy(); end = DecodeEnd::NeedPlain; return true; }   // no room, or a window could produce tokens beyond the limit (they would be fed for nothing)
@@ -1953,14 +2067,16 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                 for (int j = 0; j < nd_pld; ++j) win[1 + j] = ptmp[j];
             }
         }
+        const float prev_c0 = dconf_[0];
         int mtp_used = 0;
         if (src == kSrcMtp) {
             int use = K;
-            if (lk_.mtp_tau > 0.0f) {   // --mtp-conf: only the drafts the draft head is sure enough about (the product of its top-1 probabilities)
+            if (conf_tau > 0.0f) {   // --mtp-conf / STRATA_Q4_MTP_CONF_TAU: cumulative top-1 probability gate
                 float cum = 1.0f;
                 use = 0;
-                while (use < K && cum * dconf_[use] >= lk_.mtp_tau) cum *= dconf_[use++];
-                use = std::max<int>(1, use);
+                while (use < K && cum * dconf_[use] >= conf_tau) cum *= dconf_[use++];
+                use = std::max<int>(1, std::min<int>(use, std::max<int>(1, room - 1)));
+                while (use > 1 && !win_cap_ok(use + 1)) --use;
                 N = use + 1;
             } else if (dyn_k_on) {
                 const int k_cap = std::min<int>(K, std::max<int>(2, room - 1));
@@ -2103,6 +2219,17 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
             }
         }
         const double round_ms = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+        if (from_gated_suffix) {
+            dyn_st.suf += 1;
+        } else if (src == kSrcMtp) {
+            dyn_st.mtp_rd += 1;
+            dyn_st.mtp_keep += keep;
+            dyn_st.c0_sum += prev_c0;
+            if (N >= 0 && N <= 16) {
+                dyn_st.n_cnt[N] += 1;
+                dyn_st.n_ms[N] += round_ms;
+            }
+        }
         if (dyn_k_on && src == kSrcMtp) {
             dyn_k.observe(mtp_used, keep, 0.0, round_ms, eng_.pos());
         }
@@ -2135,7 +2262,10 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
             if (suffix_cool > 0) --suffix_cool;
             if (adaptive_on && src == kSrcMtp && made < limit) {
                 const int acc = keep - 1;
-                acc_ema = 0.65 * acc_ema + 0.35 * static_cast<double>(acc);
+                const double eff_acc = (mtp_used > 0 && mtp_used < K)
+                    ? (static_cast<double>(acc) * static_cast<double>(K) / static_cast<double>(mtp_used))
+                    : static_cast<double>(acc);
+                acc_ema = 0.65 * acc_ema + 0.35 * eff_acc;
                 const bool cjk_oov_miss = (keep == 1 && next_tok >= vocab_cap && next_tok >= 95726);
                 if (just_probed) {
                     just_probed = false;
@@ -2145,7 +2275,7 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                         low_streak = 0;
                         oov_streak = 0;
                         ascii_streak = 0;
-                    } else if (keep >= K + 1) {
+                    } else if (keep >= mtp_used + 1) {
                         plain_budget = 24;
                         acc_ema = 1.4;
                         low_streak = 0;

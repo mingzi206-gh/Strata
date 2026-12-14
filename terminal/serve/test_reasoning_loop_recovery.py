@@ -220,6 +220,41 @@ class ReasoningLoopRecovery(unittest.TestCase):
         self.assertEqual(engine.calls[1][1], 40000 - len(retained))
         self.assertNotIn('</think>', self.tok.decode(engine.calls[1][0]))
 
+    def test_chinese_reasoning_loop_detected_without_spaces(self):
+        # 58+ char clause repeated with slight punctuation -> > LOOP_TAIL_PERIOD (64) when paired,
+        # so detection must rely on CJK n-gram coverage, not tail periodicity.
+        clause = (
+            '让我重新核对一下第二步的推导结果，好像边界条件还有点不太对劲，'
+            '我们再从方案甲切换到方案乙重新验算一遍每个系数是否完全一致且无遗漏。'
+        )
+        cn_loop = clause * 60
+        self.assertGreater(reasoning_repeat_coverage(cn_loop), .9)
+        novel_cn = ''.join(f'第{i}步检查变量{chr(0x4e00 + (i % 1500))}与参数{i * 7 + 3}的关系。' for i in range(260))
+        self.assertLess(reasoning_repeat_coverage(novel_cn), .1)
+
+    def test_wrap_mode_closes_thinking_on_any_effort_and_preserves_kv_prefix(self):
+        clause = (
+            '让我重新核对一下第二步的推导结果，好像边界条件还有点不太对劲，'
+            '我们再从方案甲切换到方案乙重新验算一遍每个系数是否完全一致且无遗漏。'
+        )
+        cn_loop = clause * 60
+        ids = self.tok.encode(
+            '<|im_start|>user\n请给出最终结论<|im_end|>\n<|im_start|>assistant\n<think>\n',
+            parse_special=True,
+        )
+        engine = RecordingEngine(self.tok, [cn_loop, '最终结论：答案为 42。'])
+        service = Service(engine, self.tok, None)
+        service.answer_room = False
+        service.reasoning_loop_recovery = 'wrap'
+        events = list(service.run(ids, True, [], 40000, {}, threading.Event()))
+        self.assertEqual(len(engine.calls), 2)
+        self.assertEqual(events[-1][1]['reasoning_recoveries'], 1)
+        self.assertEqual(events[-1][1]['finish'], 'stop')
+        self.assertEqual(engine.calls[1][0][:len(ids)], ids)
+        self.assertIn('</think>', self.tok.decode(engine.calls[1][0][len(ids):]))
+        content = ''.join(e.text or '' for kind, e in events if kind == 'event' and e.kind == 'content')
+        self.assertEqual(content, '最终结论：答案为 42。')
+
 
 if __name__ == '__main__':
     unittest.main()
